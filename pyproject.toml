@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "chatkit"
+dynamic = ["version"]
+description = "A hardened LangChain chat model for the KIT ki-toolbox (vLLM) endpoint."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Yannic", email = "yannic.duan@gmail.com" }]
+keywords = ["langchain", "llm", "kit", "ki-toolbox", "vllm", "openai", "tool-calling"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "langchain-core>=1.0.0",
+    "langchain-openai>=0.3.35",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://github.com/yannicd03/ChatKIT"
+Repository = "https://github.com/yannicd03/ChatKIT"
+Issues = "https://github.com/yannicd03/ChatKIT/issues"
+
+[tool.hatch.version]
+path = "src/chatkit/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/chatkit"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
