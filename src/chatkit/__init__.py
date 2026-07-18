@@ -37,7 +37,7 @@ from .retry import (
     is_transient_error,
 )
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 # Names that require the `chatkit[langchain]` extra. Resolved lazily via
 # __getattr__ below so `import chatkit` never pulls in langchain-core/-openai.
