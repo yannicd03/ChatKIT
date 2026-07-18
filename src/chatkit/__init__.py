@@ -1,36 +1,94 @@
-"""ChatKIT — a hardened LangChain chat model for the KIT ki-toolbox endpoint.
+"""ChatKIT — the KIT ki-toolbox endpoint, two surfaces over one retry core.
 
-Folds every lesson learned about serving open models through KIT's vLLM
-OpenAI-compatible endpoint into one reusable ``ChatOpenAI`` subclass:
+    from chatkit import kit_client, kit_chat_create   # raw OpenAI SDK, core install
+    from chatkit import get_kit_model                 # LangChain/LangGraph, chatkit[langchain]
 
-    from chatkit import get_kit_model
+Core surface (always installed — depends only on ``openai`` + ``httpx``):
+  * :mod:`chatkit.constants` — shared KIT_BASE_URL / KIT_API_KEY_ENV / model default.
+  * :mod:`chatkit.retry` — provider-agnostic ``TransientRetry`` stepped backoff.
+  * :mod:`chatkit.raw` — ``kit_client()`` / ``kit_chat_create()``, the raw
+    ``openai.OpenAI`` path used by non-LangChain consumers.
 
-    llm = get_kit_model("kit.qwen3.5-397b-A17b")
-    llm.invoke("Hello!")
-
-See the module docstrings for the individual mechanisms:
+LangChain surface (the ``chatkit[langchain]`` extra — install
+``chatkit[langchain]`` to use these; accessed lazily via module ``__getattr__`` so
+importing plain ``chatkit`` never requires ``langchain-core``/``langchain-openai``):
   * :mod:`chatkit.normalizer` — strict vLLM chat-template message repair.
   * :mod:`chatkit.tool_call_parsers` — inline tool-call salvage.
   * :mod:`chatkit.client` — the ``ChatKIT`` model + ``get_kit_model`` factory.
 """
-from .client import (
+
+from __future__ import annotations
+
+from .constants import (
+    DEFAULT_KIT_MODEL,
     KIT_API_KEY_ENV,
     KIT_BASE_URL,
     KIT_VPN_HOST,
-    get_kit_model,
-    make_chat_kit_class,
+    kit_api_key,
 )
-from .normalizer import normalize_kit_messages
-from .tool_call_parsers import salvage_tool_calls
+from .raw import kit_chat_create, kit_client
+from .retry import (
+    DEFAULT_BACKOFF_STEPS,
+    DEFAULT_MAX_ATTEMPTS,
+    NON_TRANSIENT_MARKERS,
+    TRANSIENT_MARKERS,
+    TransientRetry,
+    create_with_retry,
+    is_transient_error,
+)
+
+__version__ = "0.1.0"
+
+# Names that require the `chatkit[langchain]` extra. Resolved lazily via
+# __getattr__ below so `import chatkit` never pulls in langchain-core/-openai.
+_LANGCHAIN_NAMES = frozenset(
+    {
+        "get_kit_model",
+        "make_chat_kit_class",
+        "normalize_kit_messages",
+        "salvage_tool_calls",
+        "ChatKIT",
+    }
+)
 
 __all__ = [
+    # --- core (eager) — raw OpenAI SDK + retry, no langchain required ---------
+    "kit_client",
+    "kit_chat_create",
+    "kit_api_key",
+    "TransientRetry",
+    "create_with_retry",
+    "is_transient_error",
+    "DEFAULT_BACKOFF_STEPS",
+    "DEFAULT_MAX_ATTEMPTS",
+    "TRANSIENT_MARKERS",
+    "NON_TRANSIENT_MARKERS",
+    "KIT_BASE_URL",
+    "KIT_VPN_HOST",
+    "KIT_API_KEY_ENV",
+    "DEFAULT_KIT_MODEL",
+    # --- langchain (lazy) — require `chatkit[langchain]` -----------------------
     "get_kit_model",
     "make_chat_kit_class",
     "normalize_kit_messages",
     "salvage_tool_calls",
-    "KIT_BASE_URL",
-    "KIT_VPN_HOST",
-    "KIT_API_KEY_ENV",
+    "ChatKIT",
 ]
 
-__version__ = "0.1.0"
+
+def __getattr__(name: str):
+    if name not in _LANGCHAIN_NAMES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    try:
+        from . import client as _client
+    except ImportError as exc:
+        raise ImportError(
+            f"chatkit.{name} requires the LangChain integration, which is not "
+            "installed. Install it with `pip install \"chatkit[langchain]\"` "
+            "(or `uv add \"chatkit[langchain]\"`). The langchain-free raw-SDK "
+            "surface (kit_client, kit_chat_create, TransientRetry, is_transient_error, "
+            "...) does not require this extra."
+        ) from exc
+    if name == "ChatKIT":
+        return _client._get_chat_kit_class()
+    return getattr(_client, name)

@@ -27,17 +27,11 @@ from typing import Any, Optional
 
 from langchain_core.language_models import BaseChatModel
 
+from .constants import KIT_API_KEY_ENV, KIT_BASE_URL, KIT_VPN_HOST
 from .normalizer import normalize_kit_messages
 from .tool_call_parsers import salvage_tool_calls
 
 logger = logging.getLogger("chatkit")
-
-#: Default base URL for the KIT ki-toolbox OpenAI-compatible endpoint.
-KIT_BASE_URL = "https://ki-toolbox.scc.kit.edu/api/v1"
-#: Host used for the fail-fast VPN reachability preflight.
-KIT_VPN_HOST = "ki-toolbox.scc.kit.edu"
-#: Environment variable read for the API key when one isn't passed explicitly.
-KIT_API_KEY_ENV = "KIT_API_KEY"
 
 
 def _salvage_into_message(model_name: str, msg) -> None:

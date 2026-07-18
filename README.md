@@ -1,15 +1,31 @@
 # ChatKIT
 
-A hardened [LangChain](https://python.langchain.com/) chat model for the **KIT
-ki-toolbox** endpoint (`ki-toolbox.scc.kit.edu`) — the SCC's vLLM-backed,
-OpenAI-compatible gateway to open models like `kit.qwen3.5-397b-A17b`,
-`kit.mistral-small-4-119b-a8b`, `kit.minimax-m2.7-229b`, and `kit.gemma4-31b-it`.
+Client library for the **KIT ki-toolbox** endpoint (`ki-toolbox.scc.kit.edu`) —
+the SCC's vLLM-backed, OpenAI-compatible gateway to open models like
+`kit.qwen3.5-397b-A17b`, `kit.mistral-small-4-119b-a8b`, `kit.minimax-m2.7-229b`,
+and `kit.gemma4-31b-it`.
 
-`ChatKIT` is a thin `ChatOpenAI` subclass that folds in every hard-won lesson
-about making multi-agent / multi-step workloads *just work* against KIT's vLLM,
-so you don't rediscover the same 400s and silent failures in every project.
+Two independent surfaces share one retry core:
+
+* **Raw OpenAI SDK** (core install, no LangChain) — `kit_client()` /
+  `kit_chat_create()` for code built directly on the `openai` package.
+* **LangChain / LangGraph** (the `chatkit[langchain]` extra) — `get_kit_model()` /
+  `ChatKIT`, a hardened `ChatOpenAI` subclass for LangGraph agents.
+
+Both sit on the same `TransientRetry` stepped-backoff core and the same
+`KIT_BASE_URL` / `KIT_API_KEY_ENV` constants, so the resilience behaviour and
+endpoint configuration are identical regardless of which surface you use.
 
 ```python
+# Raw SDK — no langchain required
+from chatkit import kit_chat_create
+
+resp = kit_chat_create(messages=[{"role": "user", "content": "Say hi in one word."}])
+print(resp.choices[0].message.content)
+```
+
+```python
+# LangChain / LangGraph — requires `chatkit[langchain]`
 from chatkit import get_kit_model
 
 llm = get_kit_model("kit.qwen3.5-397b-A17b")   # reads KIT_API_KEY from env
@@ -19,23 +35,83 @@ print(llm.invoke("Say hi in one word.").content)
 ## Install
 
 ```bash
+# Raw SDK surface only (openai + httpx, no langchain)
 uv add "chatkit @ git+https://github.com/yannicd03/ChatKIT.git"
-# or, for local development:
-uv pip install -e .
+
+# LangChain / LangGraph surface (get_kit_model, ChatKIT, ...)
+uv add "chatkit[langchain] @ git+https://github.com/yannicd03/ChatKIT.git"
+
+# local development
+uv pip install -e ".[langchain,test]"
 ```
 
-Requires Python ≥ 3.10, `langchain-core ≥ 1.0`, and `langchain-openai ≥ 0.3.35`.
-Set `KIT_API_KEY` in your environment (or pass `api_key=...`), and be on the KIT
-VPN.
+Requires Python ≥ 3.10. The `chatkit[langchain]` extra additionally requires
+`langchain-core ≥ 1.0` and `langchain-openai ≥ 0.3.35`. Set `KIT_API_KEY` in your
+environment (or pass `api_key=...`), and be on the KIT VPN.
+
+> **Upgrading from v0.1.0?** v0.1.0 declared `langchain-core`/`langchain-openai`
+> as hard dependencies. From the next release those move to the optional
+> `langchain` extra — **consumers using `get_kit_model`, `ChatKIT`,
+> `make_chat_kit_class`, `normalize_kit_messages`, or `salvage_tool_calls` must
+> switch their dependency to `chatkit[langchain]`** when moving past the pinned
+> `v0.1.0` tag, or `import chatkit` will still succeed but accessing those names
+> will raise an `ImportError` if langchain isn't installed some other way. Names,
+> signatures, and behavior of the LangChain surface are unchanged.
 
 ## Why this exists
 
 KIT's vLLM serves many different open models, each with its own chat template
-and tool-calling quirks. A blanket `ChatOpenAI(base_url=...)` breaks in subtle,
-model-specific ways once you push multi-agent handoffs and long responses
-through it. `ChatKIT` collects the fixes:
+and tool-calling quirks, and its own way of surfacing transient failures. This
+package collects the fixes so you don't rediscover them in every project.
 
-### 1. Strict chat-template message repair (outbound)
+### Raw SDK surface: `kit_client()` / `kit_chat_create()`
+
+For code built directly on the `openai` package (no LangChain in the
+dependency tree). `kit_client()` returns a preconfigured `openai.OpenAI` pointed
+at KIT's base URL with a structured connect/read/write/pool timeout and
+`max_retries=0` (retries are owned by `TransientRetry`, not the SDK, so they
+aren't doubled up). `kit_chat_create()` wraps `client.chat.completions.create`
+in the same stepped-backoff retry used by the LangChain path.
+
+```python
+from chatkit import kit_client, kit_chat_create, TransientRetry
+
+client = kit_client()                 # or kit_client(api_key=..., base_url=...)
+retry = TransientRetry()              # share one instance across calls to keep
+                                       # the backoff level persistent
+resp = kit_chat_create(client, retry=retry, model="kit.qwen3.5-397b-A17b",
+                        messages=[{"role": "user", "content": "hi"}])
+```
+
+### Retry core: `TransientRetry`
+
+Stepped, self-resetting backoff shared by both surfaces. The backoff level
+climbs on each consecutive transient failure (across calls, not just within
+one) and resets to 0 on the first success — so a flaky endpoint is waited out
+with ever-longer pauses, and a recovered endpoint is served promptly again.
+
+Transient detection is message-marker based (not just HTTP status), because
+KIT's `"Open WebUI: Server Connection Error"` arrives as a 200/400-with-error-body
+rather than a clean 5xx — the OpenAI SDK's own status-code-based retries miss it
+entirely, which is the reason this layer exists. Auth/permission errors
+(`401`, `403`, invalid API key) short-circuit to non-transient even if a
+transient-looking token also appears in the message.
+
+```python
+from chatkit import TransientRetry, is_transient_error
+
+retry = TransientRetry()               # steps: 2s, 5s, 10s, 20s, 40s, 80s, 160s, 300s
+result = retry.run(lambda: some_call(), on_retry=lambda exc, attempt, wait: ...)
+```
+
+### LangChain surface: `get_kit_model()` / `ChatKIT`
+
+`ChatKIT` is a thin `ChatOpenAI` subclass that folds in every hard-won lesson
+about making multi-agent / multi-step workloads *just work* against KIT's
+vLLM, so you don't rediscover the same 400s and silent failures in every
+project.
+
+#### 1. Strict chat-template message repair (outbound)
 
 Some models (`mistral`, `minimax`) ship **strict** Jinja chat templates that
 reject message orderings the lenient templates (`qwen`, `gpt-oss`, `gemma`)
@@ -60,7 +136,7 @@ already-valid sequences**, so models that work today see byte-identical input:
 - **minimax** (strict, does *not* honour it): appends a neutral `user` nudge
   instead, because its reasoning template transforms the trailing turn.
 
-### 2. Inline tool-call salvage (inbound)
+#### 2. Inline tool-call salvage (inbound)
 
 If a model emits a tool call as **inline text** in `content` instead of the
 structured `tool_calls` field, the ReAct loop sees "text, no tools" and stalls.
@@ -79,8 +155,14 @@ and `kit.*` ids resolve.
 > that *does* leak inline markup (gemma/minimax/mistral/deepseek remain
 > unverified on KIT) just works. The verified inline-leak observations come from
 > the OpenRouter serving path; the parsers are carried over unchanged.
+>
+> Note the `ChatKIT` LangChain path currently relies on the OpenAI SDK's own
+> `max_retries` for connection/5xx/429 retries — KIT's non-5xx "Open WebUI"
+> transient is fully handled on the raw-SDK surface (`kit_chat_create`); wrap
+> `ChatKIT` with `TransientRetry` yourself if you need that exact handling on
+> the LangChain path too.
 
-### 3. Transport defaults
+#### 3. Transport defaults
 
 - `streaming=True` by default — prevents `httpx.RemoteProtocolError: peer closed
   connection` on long responses.
@@ -94,18 +176,39 @@ and `kit.*` ids resolve.
 ## API
 
 ```python
+# Core (always installed — openai + httpx only)
+from chatkit import (
+    kit_client,             # raw openai.OpenAI preconfigured for KIT
+    kit_chat_create,        # chat.completions.create() + stepped-backoff retry
+    kit_api_key,            # resolve KIT_API_KEY (explicit arg > env), raises if unset
+    TransientRetry,         # the stepped, self-resetting backoff core
+    create_with_retry,      # generic client.chat.completions.create() + retry
+    is_transient_error,     # message-marker transient-vs-deterministic classifier
+    DEFAULT_BACKOFF_STEPS, DEFAULT_MAX_ATTEMPTS,
+    TRANSIENT_MARKERS, NON_TRANSIENT_MARKERS,
+    KIT_BASE_URL, KIT_VPN_HOST, KIT_API_KEY_ENV, DEFAULT_KIT_MODEL,
+)
+
+# LangChain (requires `chatkit[langchain]`; resolved lazily, raises a clear
+# ImportError naming the extra if langchain isn't installed)
 from chatkit import (
     get_kit_model,          # factory: ChatKIT with KIT defaults + VPN preflight
+    ChatKIT,                # the ChatOpenAI subclass itself
     make_chat_kit_class,    # build the ChatKIT class yourself
     normalize_kit_messages, # the outbound strict-template repair (pure function)
     salvage_tool_calls,     # the inbound inline tool-call salvage (pure function)
-    KIT_BASE_URL, KIT_VPN_HOST, KIT_API_KEY_ENV,
 )
 ```
 
 `get_kit_model()` accepts `model`, `api_key`, `base_url`, `temperature`,
 `max_tokens`, `max_retries`, `timeout`, `streaming`, `preflight`, and forwards
 any extra `**kwargs` to `ChatOpenAI`.
+
+`kit_client()` accepts `api_key`, `base_url`, and forwards any extra
+`**openai_kwargs` to `openai.OpenAI`. `kit_chat_create()` accepts an optional
+client, a shared `retry` (`TransientRetry`) instance, an `on_retry` callback,
+and forwards the rest to `chat.completions.create` (defaulting `model` to
+`DEFAULT_KIT_MODEL` / `KIT_DEFAULT_MODEL` env if not given).
 
 ## Known limitations
 
@@ -115,12 +218,25 @@ any extra `**kwargs` to `ChatOpenAI`.
   The non-streaming path (`streaming=False`) strips it cleanly.
 - Only the four model families above have salvage parsers. Unknown families are
   a safe no-op.
+- `ChatKIT`'s own retries are the OpenAI SDK's `max_retries`, not
+  `TransientRetry` — see the note in section 2 above.
 
 ## Development
 
 ```bash
-uv sync --extra test
+uv sync --extra langchain --extra test
 uv run pytest
+```
+
+To verify the core (langchain-free) surface in isolation, e.g. before a
+release:
+
+```bash
+uv venv --clear /tmp/chatkit-core-check
+source /tmp/chatkit-core-check/bin/activate
+uv pip install . pytest        # no `langchain` extra
+python -c "import chatkit; chatkit.kit_client"      # OK
+python -c "import chatkit; chatkit.get_kit_model"   # raises ImportError, clear message
 ```
 
 ## License
