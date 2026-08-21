@@ -5,6 +5,12 @@ the LangChain ``ChatKIT`` model, and any caller's own retry loop) so the resilie
 behaviour is identical everywhere. Pure stdlib — no ``openai``, ``httpx``, or
 ``langchain`` import — so it is part of chatkit's core (always-installed) surface.
 
+:meth:`TransientRetry.run` and its async twin :meth:`TransientRetry.arun` share one
+instance's backoff level, so a model driven through both sync and async LangChain
+entry points ramps and resets as a single endpoint-wide view. ``arun`` sleeps with
+:func:`asyncio.sleep`; never call ``run`` from a coroutine — its :func:`time.sleep`
+blocks the whole event loop, which on a 300 s step stalls every other in-flight agent.
+
 The backoff level lives on the :class:`TransientRetry` instance: it climbs on each
 consecutive transient failure (across calls, not just within one) and resets to 0 on
 the first success. So a flaky endpoint is waited out with ever-longer pauses rather
@@ -13,8 +19,9 @@ than abandoned, and a recovered endpoint is served promptly again.
 
 from __future__ import annotations
 
+import asyncio
 import time
-from typing import Callable, Optional, Sequence, TypeVar
+from typing import Awaitable, Callable, Optional, Sequence, TypeVar
 
 T = TypeVar("T")
 
@@ -60,6 +67,7 @@ class TransientRetry:
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         is_transient: Callable[[BaseException], bool] = is_transient_error,
         sleep: Optional[Callable[[float], None]] = None,
+        asleep: Optional[Callable[[float], Awaitable[None]]] = None,
     ):
         self.steps = tuple(steps)
         self.max_attempts = max_attempts
@@ -67,7 +75,8 @@ class TransientRetry:
         # Resolve time.sleep lazily at call time (None) so tests can monkeypatch it;
         # pass an explicit callable to inject a fake clock.
         self._sleep = sleep
-        self.level = 0  # persists across run() calls; resets on any success
+        self._asleep = asleep
+        self.level = 0  # persists across run()/arun() calls; resets on any success
 
     def run(
         self,
@@ -92,6 +101,34 @@ class TransientRetry:
                     on_retry(exc, attempts, wait)
                 sleep(wait)
 
+    async def arun(
+        self,
+        fn: Callable[[], Awaitable[T]],
+        on_retry: Optional[Callable[[BaseException, int, float], None]] = None,
+    ) -> T:
+        """Async twin of :meth:`run`: awaits ``fn()`` and sleeps with ``asyncio.sleep``.
+
+        Shares ``self.level`` with :meth:`run`, so sync and async calls on one
+        instance escalate and reset the same ramp. ``on_retry(exc, attempt, wait)``
+        fires before each sleep.
+        """
+        sleep = self._asleep or asyncio.sleep
+        attempts = 0
+        while True:
+            try:
+                out = await fn()
+                self.level = 0  # endpoint alive: reset the ramp
+                return out
+            except Exception as exc:
+                attempts += 1
+                if not self._is_transient(exc) or attempts >= self.max_attempts:
+                    raise
+                wait = self.steps[min(self.level, len(self.steps) - 1)]
+                self.level += 1
+                if on_retry is not None:
+                    on_retry(exc, attempts, wait)
+                await sleep(wait)
+
 
 def create_with_retry(
     client,
@@ -106,3 +143,11 @@ def create_with_retry(
     """
     retry = retry or TransientRetry()
     return retry.run(lambda: client.chat.completions.create(**create_kwargs), on_retry=on_retry)
+
+
+# Process-wide default instance. KIT's characteristic failure is endpoint-wide (VPN
+# drop, vLLM restart, "Open WebUI: Server Connection Error", per-user budget window),
+# not per-model — so one shared ramp means the second caller to hit a dead endpoint
+# waits the escalated interval instead of restarting the ladder at 2 s. Any success
+# on any caller resets it. Pass an explicit ``TransientRetry`` to opt out of sharing.
+SHARED_RETRY = TransientRetry()

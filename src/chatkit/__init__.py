@@ -5,7 +5,8 @@
 
 Core surface (always installed — depends only on ``openai`` + ``httpx``):
   * :mod:`chatkit.constants` — shared KIT_BASE_URL / KIT_API_KEY_ENV / model default.
-  * :mod:`chatkit.retry` — provider-agnostic ``TransientRetry`` stepped backoff.
+  * :mod:`chatkit.retry` — provider-agnostic ``TransientRetry`` stepped backoff
+    (sync ``run`` + async ``arun``), plus the process-wide ``SHARED_RETRY``.
   * :mod:`chatkit.raw` — ``kit_client()`` / ``kit_chat_create()``, the raw
     ``openai.OpenAI`` path used by non-LangChain consumers.
 
@@ -31,13 +32,14 @@ from .retry import (
     DEFAULT_BACKOFF_STEPS,
     DEFAULT_MAX_ATTEMPTS,
     NON_TRANSIENT_MARKERS,
+    SHARED_RETRY,
     TRANSIENT_MARKERS,
     TransientRetry,
     create_with_retry,
     is_transient_error,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # Names that require the `chatkit[langchain]` extra. Resolved lazily via
 # __getattr__ below so `import chatkit` never pulls in langchain-core/-openai.
@@ -57,6 +59,7 @@ __all__ = [
     "kit_chat_create",
     "kit_api_key",
     "TransientRetry",
+    "SHARED_RETRY",
     "create_with_retry",
     "is_transient_error",
     "DEFAULT_BACKOFF_STEPS",

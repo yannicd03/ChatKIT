@@ -155,18 +155,38 @@ and `kit.*` ids resolve.
 > that *does* leak inline markup (gemma/minimax/mistral/deepseek remain
 > unverified on KIT) just works. The verified inline-leak observations come from
 > the OpenRouter serving path; the parsers are carried over unchanged.
->
-> Note the `ChatKIT` LangChain path currently relies on the OpenAI SDK's own
-> `max_retries` for connection/5xx/429 retries — KIT's non-5xx "Open WebUI"
-> transient is fully handled on the raw-SDK surface (`kit_chat_create`); wrap
-> `ChatKIT` with `TransientRetry` yourself if you need that exact handling on
-> the LangChain path too.
 
-#### 3. Transport defaults
+#### 3. Transient-error retry
+
+`ChatKIT` runs `_generate`, `_agenerate`, `_stream`, and `_astream` under the same
+`TransientRetry` stepped-backoff core as the raw SDK surface, via the process-wide
+`SHARED_RETRY` instance by default — KIT's characteristic failure is endpoint-wide
+(VPN drop, vLLM restart), not per-model, so sharing one ramp means a second caller
+hitting a dead endpoint waits the already-escalated interval instead of restarting
+at 2 s. Pass `retry=TransientRetry()` to `get_kit_model()` for an independent
+ladder, or `retry=False` to disable it (falling back to whatever `max_retries` the
+SDK is given).
+
+Because `TransientRetry` owns retries here, `get_kit_model()`'s own `max_retries`
+defaults to **0** — layering the SDK's own retries on top would double the backoff
+and hide the failure, the same rationale `kit_client()` already used.
+
+**Streaming retry is scoped to opening the stream** — up to and including the
+first chunk, which is what forces the request. A transient failure *after* the
+first chunk is not retried, since re-running would duplicate already-emitted text;
+it propagates as a normal exception instead. This covers the common KIT failure
+shape anyway — connection-refused / VPN-down / "Open WebUI: Server Connection
+Error" all happen before byte one.
+
+A `contextvars`-based re-entrancy guard prevents a nested retry ladder when
+`_generate` delegates into `_stream` under `streaming=True`.
+
+#### 4. Transport defaults
 
 - `streaming=True` by default — prevents `httpx.RemoteProtocolError: peer closed
   connection` on long responses.
-- Conservative `timeout` and `max_retries` (KIT's SDK-level retry).
+- Conservative `timeout`. `max_retries` defaults to `0` — see "Transient-error
+  retry" above.
 - A **fail-fast VPN preflight**: a 5 s socket probe to `ki-toolbox.scc.kit.edu`
   raises a clear *"are you connected to the KIT VPN?"* instead of a confusing
   hang. Note this is a *liveness* check only — it does **not** verify your
@@ -201,8 +221,9 @@ from chatkit import (
 ```
 
 `get_kit_model()` accepts `model`, `api_key`, `base_url`, `temperature`,
-`max_tokens`, `max_retries`, `timeout`, `streaming`, `preflight`, and forwards
-any extra `**kwargs` to `ChatOpenAI`.
+`max_tokens`, `max_retries` (SDK-level, defaults to `0`), `timeout`, `streaming`,
+`preflight`, `retry` (`TransientRetry` policy — `None`/instance/`False`, see
+"Transient-error retry" above), and forwards any extra `**kwargs` to `ChatOpenAI`.
 
 `kit_client()` accepts `api_key`, `base_url`, and forwards any extra
 `**openai_kwargs` to `openai.OpenAI`. `kit_chat_create()` accepts an optional
@@ -218,8 +239,10 @@ and forwards the rest to `chat.completions.create` (defaulting `model` to
   The non-streaming path (`streaming=False`) strips it cleanly.
 - Only the four model families above have salvage parsers. Unknown families are
   a safe no-op.
-- `ChatKIT`'s own retries are the OpenAI SDK's `max_retries`, not
-  `TransientRetry` — see the note in section 2 above.
+- `ChatKIT` streaming retry only covers opening the stream (through the first
+  chunk); a transient failure after that point is not retried and propagates
+  normally, to avoid duplicating already-emitted text — see "Transient-error
+  retry" above.
 
 ## Development
 

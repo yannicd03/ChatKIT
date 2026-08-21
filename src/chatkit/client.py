@@ -16,9 +16,16 @@ OpenAI-compatible endpoint:
 * **Transport** — ``streaming=True`` by default (prevents "peer closed
   connection" on long responses), a conservative ``timeout``, and a fail-fast
   VPN preflight in :func:`get_kit_model`.
+* **Resilience** — every model call runs under :class:`chatkit.retry.TransientRetry`,
+  the same stepped-backoff core the raw surface uses (:mod:`chatkit.raw`), so a
+  flaky endpoint is waited out rather than surfaced as a failed agent turn. The
+  OpenAI SDK's own ``max_retries`` defaults to ``0`` here for exactly the reason
+  given in :mod:`chatkit.raw` — stacking two retry layers doubles the backoff and
+  hides the failure.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -29,9 +36,21 @@ from langchain_core.language_models import BaseChatModel
 
 from .constants import KIT_API_KEY_ENV, KIT_BASE_URL, KIT_VPN_HOST
 from .normalizer import normalize_kit_messages
+from .retry import SHARED_RETRY
 from .tool_call_parsers import salvage_tool_calls
 
 logger = logging.getLogger("chatkit")
+
+# Re-entrancy guard. ``ChatOpenAI._generate`` delegates to ``self._stream`` when
+# ``streaming=True``, so a naive wrapper on both would nest one retry ladder inside
+# the other and multiply the attempt budget. Whichever entry point is reached first
+# owns the retry; inner ones pass straight through. A ContextVar (not an instance
+# flag) because ORCA-style callers share one model instance across concurrently
+# running agents, where an instance flag would leak between coroutines.
+_IN_RETRY = contextvars.ContextVar("chatkit_in_retry", default=False)
+
+# Sentinel: "the stream ended before yielding anything".
+_NO_CHUNK = object()
 
 
 def _salvage_into_message(model_name: str, msg) -> None:
@@ -60,6 +79,7 @@ def make_chat_kit_class():
     from langchain_core.messages import AIMessage, AIMessageChunk
     from langchain_core.outputs import ChatGenerationChunk
     from langchain_openai import ChatOpenAI
+    from pydantic import PrivateAttr
 
     class ChatKIT(ChatOpenAI):
         """``ChatOpenAI`` for the KIT endpoint with strict-template + salvage guards.
@@ -69,6 +89,114 @@ def make_chat_kit_class():
         salvages inline tool-call markup on the way back in. Both passes are
         no-ops on well-behaved traffic, so models that work today are unaffected.
         """
+
+        # --- Transient-error retry -------------------------------------------
+        # ``None`` (the default) means "use the process-wide SHARED_RETRY";
+        # ``False`` disables retry for this instance; a TransientRetry instance
+        # uses that ladder. Set via ``get_kit_model(retry=...)``.
+        _retry: Any = PrivateAttr(default=None)
+
+        def _effective_retry(self):
+            if self._retry is False:
+                return None
+            return self._retry or SHARED_RETRY
+
+        def _on_retry(self, exc, attempt, wait):
+            logger.warning(
+                "[ChatKIT] transient error from KIT (attempt %d, retry in %.0fs) "
+                "model=%s: %s",
+                attempt, wait, getattr(self, "model_name", "?"), exc,
+            )
+
+        # Non-streaming: the whole response is produced inside the retried call,
+        # so a transient failure re-runs cleanly with nothing already emitted.
+        def _generate(self, *args, **kwargs):
+            call = super()._generate
+            retry = self._effective_retry()
+            if retry is None or _IN_RETRY.get():
+                return call(*args, **kwargs)
+            token = _IN_RETRY.set(True)
+            try:
+                return retry.run(lambda: call(*args, **kwargs), on_retry=self._on_retry)
+            finally:
+                _IN_RETRY.reset(token)
+
+        async def _agenerate(self, *args, **kwargs):
+            call = super()._agenerate
+            retry = self._effective_retry()
+            if retry is None or _IN_RETRY.get():
+                return await call(*args, **kwargs)
+            token = _IN_RETRY.set(True)
+            try:
+                return await retry.arun(
+                    lambda: call(*args, **kwargs), on_retry=self._on_retry)
+            finally:
+                _IN_RETRY.reset(token)
+
+        # Streaming: retry only covers opening the stream — i.e. up to and
+        # including the FIRST chunk, which is what forces the request. Once a
+        # chunk has been handed to the caller the response is partially consumed
+        # and re-running would duplicate emitted text, so mid-stream failures
+        # propagate. This is the common KIT case anyway: connection refused / VPN
+        # down / "Open WebUI: Server Connection Error" all land before byte one.
+        def _stream(self, *args, **kwargs):
+            call = super()._stream
+            retry = self._effective_retry()
+
+            def _open():
+                iterator = call(*args, **kwargs)
+                return iterator, next(iterator, _NO_CHUNK)
+
+            if retry is None or _IN_RETRY.get():
+                iterator, first = _open()
+            else:
+                token = _IN_RETRY.set(True)
+                try:
+                    iterator, first = retry.run(_open, on_retry=self._on_retry)
+                finally:
+                    _IN_RETRY.reset(token)
+
+            acc = None
+            if first is not _NO_CHUNK:
+                acc = first
+                yield first
+            for chunk in iterator:
+                acc = chunk if acc is None else acc + chunk
+                yield chunk
+            tail = self._salvage_tail_chunk(acc)
+            if tail is not None:
+                yield tail
+
+        async def _astream(self, *args, **kwargs):
+            call = super()._astream
+            retry = self._effective_retry()
+
+            async def _open():
+                iterator = call(*args, **kwargs).__aiter__()
+                try:
+                    return iterator, await iterator.__anext__()
+                except StopAsyncIteration:
+                    return iterator, _NO_CHUNK
+
+            if retry is None or _IN_RETRY.get():
+                iterator, first = await _open()
+            else:
+                token = _IN_RETRY.set(True)
+                try:
+                    iterator, first = await retry.arun(_open, on_retry=self._on_retry)
+                finally:
+                    _IN_RETRY.reset(token)
+
+            acc = None
+            if first is not _NO_CHUNK:
+                acc = first
+                yield first
+            async for chunk in iterator:
+                acc = chunk if acc is None else acc + chunk
+                yield chunk
+            tail = self._salvage_tail_chunk(acc)
+            if tail is not None:
+                yield tail
 
         # --- Outbound: strict-template message normalization ----------------
         def _get_request_payload(self, input_, *, stop=None, **kwargs):
@@ -132,24 +260,6 @@ def make_chat_kit_class():
                 message=AIMessageChunk(content="", tool_call_chunks=tool_call_chunks)
             )
 
-        def _stream(self, *args, **kwargs):
-            acc = None
-            for chunk in super()._stream(*args, **kwargs):
-                acc = chunk if acc is None else acc + chunk
-                yield chunk
-            tail = self._salvage_tail_chunk(acc)
-            if tail is not None:
-                yield tail
-
-        async def _astream(self, *args, **kwargs):
-            acc = None
-            async for chunk in super()._astream(*args, **kwargs):
-                acc = chunk if acc is None else acc + chunk
-                yield chunk
-            tail = self._salvage_tail_chunk(acc)
-            if tail is not None:
-                yield tail
-
     return ChatKIT
 
 
@@ -187,10 +297,11 @@ def get_kit_model(
     base_url: str = KIT_BASE_URL,
     temperature: float = 0.2,
     max_tokens: int = 10000,
-    max_retries: int = 1,
+    max_retries: int = 0,
     timeout: float = 120,
     streaming: bool = True,
     preflight: bool = True,
+    retry: Any = None,
     **kwargs: Any,
 ) -> BaseChatModel:
     """Construct a :class:`ChatKIT` model with the KIT defaults baked in.
@@ -199,8 +310,16 @@ def get_kit_model(
         model: KIT model id, e.g. ``"kit.qwen3.5-397b-A17b"``.
         api_key: KIT API key. Defaults to the ``KIT_API_KEY`` environment var.
         base_url: KIT OpenAI-compatible base URL.
-        temperature, max_tokens, max_retries, timeout: standard generation /
-            transport knobs (defaults chosen for KIT's long-response behaviour).
+        temperature, max_tokens, timeout: standard generation / transport knobs
+            (defaults chosen for KIT's long-response behaviour).
+        max_retries: the OpenAI SDK's own retry count. Defaults to ``0`` because
+            :class:`chatkit.retry.TransientRetry` owns retries here — stacking both
+            doubles the backoff and hides the failure (same rationale as
+            :mod:`chatkit.raw`). Raise it only if you also pass ``retry=False``.
+        retry: transient-error policy. ``None`` (default) uses the process-wide
+            :data:`chatkit.retry.SHARED_RETRY`; pass a :class:`TransientRetry` for
+            an independent ladder, or ``False`` to disable retry entirely and fall
+            back to whatever ``max_retries`` the SDK is given.
         streaming: keep ``True`` (default) to avoid "peer closed connection" on
             long responses. Inline tool-call salvage is wired for both the
             streaming and non-streaming paths.
@@ -215,7 +334,7 @@ def get_kit_model(
     if preflight:
         _vpn_preflight()
     ChatKIT = _get_chat_kit_class()
-    return ChatKIT(
+    model = ChatKIT(
         api_key=api_key or os.environ.get(KIT_API_KEY_ENV),
         base_url=base_url,
         model=model,
@@ -226,3 +345,6 @@ def get_kit_model(
         streaming=streaming,
         **kwargs,
     )
+    if retry is not None:
+        model._retry = retry
+    return model
