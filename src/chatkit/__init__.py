@@ -9,6 +9,10 @@ Core surface (always installed — depends only on ``openai`` + ``httpx``):
     (sync ``run`` + async ``arun``), plus the process-wide ``SHARED_RETRY``.
   * :mod:`chatkit.raw` — ``kit_client()`` / ``kit_chat_create()``, the raw
     ``openai.OpenAI`` path used by non-LangChain consumers.
+  * :mod:`chatkit.reasoning` — which KIT models carry a separate
+    ``reasoning_content`` channel, the ``reasoning_effort`` default that stops it
+    from eating ``max_tokens``, and the response repair the LangChain surface
+    applies. Pure stdlib, so raw-SDK callers can use it too.
 
 LangChain surface (the ``chatkit[langchain]`` extra — install
 ``chatkit[langchain]`` to use these; accessed lazily via module ``__getattr__`` so
@@ -28,6 +32,13 @@ from .constants import (
     kit_api_key,
 )
 from .raw import kit_chat_create, kit_client
+from .reasoning import (
+    DEFAULT_REASONING_EFFORT,
+    REASONING_MODEL_MARKERS,
+    default_reasoning_effort,
+    extract_reasoning_content,
+    is_reasoning_model,
+)
 from .retry import (
     DEFAULT_BACKOFF_STEPS,
     DEFAULT_MAX_ATTEMPTS,
@@ -39,7 +50,7 @@ from .retry import (
     is_transient_error,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # Names that require the `chatkit[langchain]` extra. Resolved lazily via
 # __getattr__ below so `import chatkit` never pulls in langchain-core/-openai.
@@ -70,6 +81,11 @@ __all__ = [
     "KIT_VPN_HOST",
     "KIT_API_KEY_ENV",
     "DEFAULT_KIT_MODEL",
+    "REASONING_MODEL_MARKERS",
+    "DEFAULT_REASONING_EFFORT",
+    "is_reasoning_model",
+    "default_reasoning_effort",
+    "extract_reasoning_content",
     # --- langchain (lazy) — require `chatkit[langchain]` -----------------------
     "get_kit_model",
     "make_chat_kit_class",

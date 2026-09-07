@@ -181,7 +181,60 @@ Error" all happen before byte one.
 A `contextvars`-based re-entrancy guard prevents a nested retry ladder when
 `_generate` delegates into `_stream` under `streaming=True`.
 
-#### 4. Transport defaults
+#### 4. Reasoning models: budget defaults + `reasoning_content` repair
+
+Some KIT models return their chain of thought on a **separate `reasoning_content`
+channel** rather than inside `content`. That channel is billed against the *same*
+`max_tokens` budget as the answer, and `langchain-openai` does not read it at all
+(neither `_convert_dict_to_message` nor `_convert_delta_to_message_chunk` — checked
+against 1.1.0 and 1.3.5). Two things break as a result:
+
+| Symptom | What actually happened |
+|---|---|
+| `AIMessage(content="")`, `finish_reason="length"` | the reasoning ran past `max_tokens` and the answer never started |
+| `AIMessage(content="")`, `finish_reason="stop"` | the model answered *inside* the reasoning channel and LangChain dropped it |
+
+Measured on `kit.glm-5.3` (2026-09-07, 6-15 KB LLM-judge prompts,
+`temperature=0.1`, `max_tokens=3000`): **3 of 4 prompts** came back with
+`content=""`, `finish_reason="length"` and `output_token_details.reasoning` at
+3013-3015 — the reasoning consumed *100% of the completion budget*. Downstream
+this surfaced as `Expecting value: line 1 column 1 (char 0)`, which points
+nowhere near the cause.
+
+**Outbound — `reasoning_effort` is the only knob KIT honours.** Probed on
+`kit.glm-5.3`: `thinking={"type": "disabled"}`, `enable_thinking=False`,
+`chat_template_kwargs={"enable_thinking": False}` and `reasoning={"max_tokens": 0}`
+are all accepted **without a 400 and without any effect** — silently ignored.
+So `get_kit_model()` defaults reasoning models to `reasoning_effort="low"`:
+
+| Setting | Judge prompts parsed | Wall time / prompt | Completion tokens |
+|---|---|---|---|
+| `max_tokens=3000` (before) | 1 / 4 | 74-196 s | 1369, else 3000 (truncated) |
+| `max_tokens=16000` | 3 / 4 | 90-452 s, one **504 at 600 s** | 1275-6080 |
+| `max_tokens=3000` + `reasoning_effort="low"` | **4 / 4** | **25-38 s** | 249-518 |
+
+Raising `max_tokens` is *not* the fix: it trades a parse error for a gateway
+timeout. Pass `reasoning_effort=None` to opt out, or `"medium"`/`"high"` to trade
+latency for depth (and budget `max_tokens` accordingly).
+
+**Inbound — the channel is surfaced, never silently swallowed.** On both the
+streaming and non-streaming paths `reasoning_content` is attached to
+`additional_kwargs["reasoning_content"]`. If `content` is empty on a *completed*
+generation, the reasoning is promoted into `content` and flagged with
+`additional_kwargs["reasoning_promoted"]`, so a caller reading only `.content`
+still gets the answer. A **truncated** chain of thought (`finish_reason="length"`)
+is deliberately *not* promoted — half a monologue is not an answer — but it does
+log a warning naming `max_tokens` and `reasoning_effort`, so the next reader is
+not left staring at a JSON parse error.
+
+Which models this applies to is a **measured list, not a guess**: every
+chat-capable model in the KIT catalog was probed on 2026-09-07 and only the GLM
+family (`kit.glm-5.3`, and `alias.complex-local` which routes to it) returned a
+non-empty reasoning channel. `kit.deepseek-v4-flash`,
+`kit.mistral-small-4-119b-a8b`, the `azure.gpt-*` and `google.*` routes all
+returned `reasoning_content=""` and are byte-identical before and after.
+
+#### 5. Transport defaults
 
 - `streaming=True` by default — prevents `httpx.RemoteProtocolError: peer closed
   connection` on long responses.
@@ -218,12 +271,22 @@ from chatkit import (
     normalize_kit_messages, # the outbound strict-template repair (pure function)
     salvage_tool_calls,     # the inbound inline tool-call salvage (pure function)
 )
+
+# Reasoning-model helpers (core — pure stdlib, usable from the raw SDK surface)
+from chatkit import (
+    is_reasoning_model,        # does this KIT model have a reasoning_content channel?
+    default_reasoning_effort,  # the reasoning_effort chatkit would apply, or None
+    extract_reasoning_content, # read reasoning_content off a message / delta
+    REASONING_MODEL_MARKERS, DEFAULT_REASONING_EFFORT,
+)
 ```
 
 `get_kit_model()` accepts `model`, `api_key`, `base_url`, `temperature`,
 `max_tokens`, `max_retries` (SDK-level, defaults to `0`), `timeout`, `streaming`,
 `preflight`, `retry` (`TransientRetry` policy — `None`/instance/`False`, see
-"Transient-error retry" above), and forwards any extra `**kwargs` to `ChatOpenAI`.
+"Transient-error retry" above), `reasoning_effort` (unset → the per-model default,
+`None` → send nothing, see "Reasoning models" above), and forwards any extra
+`**kwargs` to `ChatOpenAI`.
 
 `kit_client()` accepts `api_key`, `base_url`, and forwards any extra
 `**openai_kwargs` to `openai.OpenAI`. `kit_chat_create()` accepts an optional
@@ -239,6 +302,11 @@ and forwards the rest to `chat.completions.create` (defaulting `model` to
   The non-streaming path (`streaming=False`) strips it cleanly.
 - Only the four model families above have salvage parsers. Unknown families are
   a safe no-op.
+- **`reasoning_effort` is a coarse knob.** KIT ignores every finer thinking
+  control, so the choice is effectively low/medium/high. `"low"` shortens the
+  chain of thought, which for a scoring or judging task is a quality trade — not
+  a free win. If you need deep reasoning, pass a higher effort *and* raise
+  `max_tokens`, and expect minutes per call.
 - `ChatKIT` streaming retry only covers opening the stream (through the first
   chunk); a transient failure after that point is not retried and propagates
   normally, to avoid duplicating already-emitted text — see "Transient-error

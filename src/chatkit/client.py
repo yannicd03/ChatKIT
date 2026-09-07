@@ -13,6 +13,11 @@ OpenAI-compatible endpoint:
   paths, reconstructing structured ``tool_calls`` if a model leaks them as text.
   Defensive: KIT's vLLM parses tool calls server-side, so this is dormant for
   the KIT models observed to date. See :mod:`chatkit.tool_call_parsers`.
+* **Reasoning models** — models with a separate ``reasoning_content`` channel
+  (the GLM family on KIT today) get a ``reasoning_effort`` default so their chain
+  of thought cannot eat the whole ``max_tokens`` budget and leave ``content``
+  empty, and their reasoning is surfaced on ``additional_kwargs`` instead of
+  being dropped by ``langchain-openai``. See :mod:`chatkit.reasoning`.
 * **Transport** — ``streaming=True`` by default (prevents "peer closed
   connection" on long responses), a conservative ``timeout``, and a fail-fast
   VPN preflight in :func:`get_kit_model`.
@@ -36,6 +41,11 @@ from langchain_core.language_models import BaseChatModel
 
 from .constants import KIT_API_KEY_ENV, KIT_BASE_URL, KIT_VPN_HOST
 from .normalizer import normalize_kit_messages
+from .reasoning import (
+    apply_reasoning_content,
+    default_reasoning_effort,
+    extract_reasoning_content,
+)
 from .retry import SHARED_RETRY
 from .tool_call_parsers import salvage_tool_calls
 
@@ -51,6 +61,26 @@ _IN_RETRY = contextvars.ContextVar("chatkit_in_retry", default=False)
 
 # Sentinel: "the stream ended before yielding anything".
 _NO_CHUNK = object()
+
+# Sentinel distinguishing "caller said nothing about reasoning_effort" (apply the
+# per-model default) from "caller explicitly asked for none" (send no parameter).
+_UNSET = object()
+
+
+def _reasoning_from_response(response) -> tuple[str, Optional[str]]:
+    """``(reasoning_content, finish_reason)`` from a non-streaming chat completion.
+
+    Accepts both the pydantic ``ChatCompletion`` the OpenAI SDK returns and the
+    plain dict some transports hand to ``_create_chat_result``.
+    """
+    choices = response.get("choices") if isinstance(response, dict) else getattr(response, "choices", None)
+    if not choices:
+        return "", None
+    choice = choices[0]
+    if isinstance(choice, dict):
+        return extract_reasoning_content(choice.get("message")), choice.get("finish_reason")
+    return extract_reasoning_content(getattr(choice, "message", None)), getattr(
+        choice, "finish_reason", None)
 
 
 def _salvage_into_message(model_name: str, msg) -> None:
@@ -163,6 +193,9 @@ def make_chat_kit_class():
             for chunk in iterator:
                 acc = chunk if acc is None else acc + chunk
                 yield chunk
+            reasoning_tail = self._reasoning_tail_chunk(acc)
+            if reasoning_tail is not None:
+                yield reasoning_tail
             tail = self._salvage_tail_chunk(acc)
             if tail is not None:
                 yield tail
@@ -194,6 +227,9 @@ def make_chat_kit_class():
             async for chunk in iterator:
                 acc = chunk if acc is None else acc + chunk
                 yield chunk
+            reasoning_tail = self._reasoning_tail_chunk(acc)
+            if reasoning_tail is not None:
+                yield reasoning_tail
             tail = self._salvage_tail_chunk(acc)
             if tail is not None:
                 yield tail
@@ -216,11 +252,42 @@ def make_chat_kit_class():
         # --- Inbound (non-streaming): salvage on _create_chat_result --------
         def _create_chat_result(self, response, generation_info=None):
             result = super()._create_chat_result(response, generation_info)
+            reasoning, finish_reason = _reasoning_from_response(response)
             for gen in result.generations:
                 msg = getattr(gen, "message", None)
                 if isinstance(msg, AIMessage):
+                    # Reasoning first: a promoted answer is still eligible for
+                    # tool-call salvage, and salvage must see the final content.
+                    apply_reasoning_content(
+                        msg, reasoning, finish_reason,
+                        model_name=self.model_name, max_tokens=self.max_tokens,
+                    )
                     _salvage_into_message(self.model_name, msg)
             return result
+
+        # --- Inbound (streaming): keep the reasoning channel alive ----------
+        # ``langchain-openai`` builds each chunk with ``_convert_delta_to_message_chunk``,
+        # which reads only content/function_call/tool_calls — ``reasoning_content``
+        # never leaves the raw delta. This is the single chokepoint every streamed
+        # chunk passes through, so re-attaching it here means LangChain's own
+        # ``additional_kwargs`` merge (which concatenates strings) reassembles the
+        # full reasoning text across chunks for free.
+        def _convert_chunk_to_generation_chunk(
+            self, chunk, default_chunk_class, base_generation_info,
+        ):
+            gen_chunk = super()._convert_chunk_to_generation_chunk(
+                chunk, default_chunk_class, base_generation_info)
+            if gen_chunk is None:
+                return None
+            choices = (chunk.get("choices") or []) if isinstance(chunk, dict) else []
+            if choices:
+                reasoning = extract_reasoning_content(choices[0].get("delta"))
+                if reasoning:
+                    msg = getattr(gen_chunk, "message", None)
+                    kwargs = getattr(msg, "additional_kwargs", None)
+                    if isinstance(kwargs, dict):
+                        kwargs["reasoning_content"] = reasoning
+            return gen_chunk
 
         # --- Inbound (streaming): salvage via a tail chunk ------------------
         # Under ``streaming=True`` LangChain assembles the message from streamed
@@ -230,6 +297,31 @@ def make_chat_kit_class():
         # one extra chunk carrying the reconstructed calls. The leftover markup
         # stays in ``content`` (already-streamed text can't be retracted), but
         # the ReAct loop now sees the structured calls and routes correctly.
+        # Streaming twin of the ``_create_chat_result`` reasoning repair. Under
+        # ``streaming=True`` LangChain assembles the final message from the chunks
+        # we yield, so a promotion cannot be done by mutating anything — the
+        # reasoning has to be emitted as one extra chunk of content, exactly as
+        # the tool-call salvage below emits its reconstructed calls.
+        def _reasoning_tail_chunk(self, acc):
+            if acc is None:
+                return None
+            msg = getattr(acc, "message", None)
+            if msg is None:
+                return None
+            reasoning = (getattr(msg, "additional_kwargs", None) or {}).get(
+                "reasoning_content") or ""
+            finish_reason = (getattr(acc, "generation_info", None) or {}).get(
+                "finish_reason")
+            # Mutates the accumulator too, so the salvage pass below sees the
+            # promoted content rather than the empty string it replaced.
+            promoted = apply_reasoning_content(
+                msg, reasoning, finish_reason,
+                model_name=self.model_name, max_tokens=self.max_tokens,
+            )
+            if not promoted:
+                return None
+            return ChatGenerationChunk(message=AIMessageChunk(content=promoted))
+
         def _salvage_tail_chunk(self, acc):
             if acc is None:
                 return None
@@ -302,6 +394,7 @@ def get_kit_model(
     streaming: bool = True,
     preflight: bool = True,
     retry: Any = None,
+    reasoning_effort: Any = _UNSET,
     **kwargs: Any,
 ) -> BaseChatModel:
     """Construct a :class:`ChatKIT` model with the KIT defaults baked in.
@@ -316,6 +409,15 @@ def get_kit_model(
             :class:`chatkit.retry.TransientRetry` owns retries here — stacking both
             doubles the backoff and hides the failure (same rationale as
             :mod:`chatkit.raw`). Raise it only if you also pass ``retry=False``.
+        reasoning_effort: thinking budget for models with a separate
+            ``reasoning_content`` channel. Left unset (the default) chatkit applies
+            :data:`chatkit.reasoning.DEFAULT_REASONING_EFFORT` to the reasoning
+            families in :data:`chatkit.reasoning.REASONING_MODEL_MARKERS` and sends
+            nothing for every other model. Pass ``None`` to send nothing even for a
+            reasoning model — note that an unbounded chain of thought is billed
+            against ``max_tokens`` and can consume it entirely, returning
+            ``content=""`` with ``finish_reason="length"``. Pass ``"medium"`` /
+            ``"high"`` to trade latency for depth (budget accordingly).
         retry: transient-error policy. ``None`` (default) uses the process-wide
             :data:`chatkit.retry.SHARED_RETRY`; pass a :class:`TransientRetry` for
             an independent ladder, or ``False`` to disable retry entirely and fall
@@ -333,6 +435,17 @@ def get_kit_model(
     """
     if preflight:
         _vpn_preflight()
+    if reasoning_effort is _UNSET:
+        reasoning_effort = default_reasoning_effort(model)
+        if reasoning_effort is not None:
+            logger.info(
+                "[ChatKIT] %s has a separate reasoning channel billed against "
+                "max_tokens; defaulting reasoning_effort=%r so the answer is not "
+                "starved of budget. Pass reasoning_effort=None to opt out.",
+                model, reasoning_effort,
+            )
+    if reasoning_effort is not None:
+        kwargs["reasoning_effort"] = reasoning_effort
     ChatKIT = _get_chat_kit_class()
     model = ChatKIT(
         api_key=api_key or os.environ.get(KIT_API_KEY_ENV),
