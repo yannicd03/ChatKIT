@@ -198,6 +198,15 @@ class TestDeepseekBlockParser:
 # ---------------------------------------------------------------------------
 
 class TestKitIdResolution:
+    """The ids below are SPELLINGS under test, not a claim about the catalog.
+
+    What this class pins is that a ``kit.``-prefixed id reaches its family
+    parser at all. The gemma/qwen/minimax/gpt-oss ids are the ones KIT actually
+    served in 2026-07, when the ``startswith`` matcher was replaced — they were
+    retired from the catalog by 2026-09-20 and are kept deliberately, because a
+    retired id is exactly the case family matching has to keep surviving.
+    """
+
     def test_kit_gemma_resolves_to_gemma_parser(self):
         raw = '<call:handoff_to_data_agent task_description="x" />'
         calls, _ = salvage_tool_calls("kit.gemma4-31b-it", raw)
@@ -222,7 +231,7 @@ class TestKitIdResolution:
             "<|tool_calls_begin|><|tool_call_begin|>function\nf<|tool_sep|>"
             '{"a": 1}<|tool_call_end|><|tool_calls_end|>'
         )
-        calls, _ = salvage_tool_calls("kit.deepseek-v4-pro", raw)
+        calls, _ = salvage_tool_calls("kit.deepseek-v4-flash", raw)
         assert len(calls) == 1
         assert calls[0]["name"] == "f"
 

@@ -7,10 +7,13 @@ empty. LangGraph's ``create_agent`` ReAct loop then sees "the model produced
 text, no tools" and either stops or routes incorrectly.
 
 This module provides a parser registry that detects such patterns and
-reconstructs the structured tool-call list. Matching is **family-based** so the
-same parser handles a family regardless of how the id is spelled — an OpenRouter
-slug (``google/gemma-4-31b-it``, ``qwen/qwen3.6-72b``) or a KIT id
-(``kit.gemma4-31b-it``, ``kit.qwen3.5-397b-A17b``) both resolve to their family.
+reconstructs the structured tool-call list. Matching is **family-based** — a
+lowercase substring of the model id — so the same parser handles a family
+however the id is spelled: an OpenRouter slug (``google/gemma-4-31b-it``,
+``qwen/qwen3.6-72b``) and a KIT id (``kit.deepseek-v4-flash``) each resolve to
+their family. Family matching is also what makes KIT's catalog churn a non-event
+here: a family token keeps matching after the concrete id it was written for is
+retired.
 
 ### Verified vs defensive
 
@@ -26,11 +29,13 @@ the structured ``tool_calls`` field is empty, so they are safe even when the
 underlying model is working correctly.
 
 **KIT note.** On the KIT ki-toolbox endpoint, vLLM is configured to parse tool
-calls server-side into the structured field, so for the KIT models observed to
-date (``kit.qwen3.5-397b-A17b``, ``kit.gpt-oss-120b``) this layer is dormant —
-it is wired into :class:`chatkit.client.ChatKIT` as defense-in-depth for any
-KIT-served open model that might leak inline markup (gemma/minimax/mistral/
-deepseek families remain unverified on KIT).
+calls server-side into the structured field. On the KIT models observed when
+this was written (2026-07, chatkit v0.1.0: ``kit.qwen3.5-397b-A17b`` and
+``kit.gpt-oss-120b``, both since retired from the catalog) this layer never
+fired. That is an observation with a date on it, not a standing property of
+today's catalog — it is wired into :class:`chatkit.client.ChatKIT` as
+defense-in-depth for any KIT-served open model that might leak inline markup
+(gemma/minimax/mistral/deepseek families remain unverified on KIT).
 
 ### Hooking in
 
@@ -414,10 +419,13 @@ def _parse_deepseek_block(content: str) -> Tuple[List[Dict[str, Any]], str]:
 # Order matters — the first matching family token wins. Matching is a
 # case-insensitive **substring** test so a single token resolves both the
 # OpenRouter slug and the KIT id for a family:
-#   "gemma"    -> google/gemma-4-31b-it, kit.gemma4-31b-it
-#   "minimax"  -> minimax/minimax-m2.7,  kit.minimax-m2.7-229b
-#   "qwen"     -> qwen/qwen3.6-72b,      kit.qwen3.5-397b-A17b
-#   "deepseek" -> deepseek/deepseek-v4,  kit.deepseek-*
+#   "gemma"    -> google/gemma-4-31b-it, kit.gemma4-31b-it †
+#   "minimax"  -> minimax/minimax-m2.7,  kit.minimax-m2.7-229b †
+#   "qwen"     -> qwen/qwen3.6-72b,      kit.qwen3.5-397b-A17b †
+#   "deepseek" -> deepseek/deepseek-v4,  kit.deepseek-v4-flash
+# († the KIT ids these tokens were written for in 2026-07; retired from the
+# catalog by 2026-09-20. They are kept as spelling samples precisely because the
+# TOKEN is what matches — the next kit.gemma*/kit.qwen* id resolves unchanged.)
 # A family only fires when its inline pattern is actually present *and* the
 # structured `tool_calls` field is empty (enforced by the caller), so a broad
 # substring match cannot produce false positives on a well-behaved model.

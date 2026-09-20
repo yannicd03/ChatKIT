@@ -205,7 +205,10 @@ class TestTrailingAssistantRepair:
             {"role": "user", "content": "q"},
             {"role": "assistant", "content": "a real partial answer"},
         ]
-        for model in ("", "kit.qwen3.5-397b-A17b", "kit.gpt-oss-120b"):
+        # Family tokens plus a live KIT id: the remedy is keyed on the family
+        # substring, so a concrete catalog id is only worth naming to prove the
+        # ``kit.``-prefixed spelling also lands in the lenient branch.
+        for model in ("", "qwen", "gpt-oss", "kit.deepseek-v4-flash"):
             out, cont = normalize_kit_messages(msgs, model_name=model)
             assert out == msgs
             assert cont is False
@@ -342,9 +345,12 @@ class TestChatKITPayloadWiring:
 
     def test_minimax_trailing_content_appends_user_no_extra_body(self):
         ChatKIT = make_chat_kit_class()
+        # Bare family token: the remedy is selected by name substring, so this
+        # is what the test is actually about (see the module's other minimax
+        # cases), not whichever minimax id the KIT catalog carries today.
         model = ChatKIT(
             api_key="sk-test", base_url="https://example.invalid/v1",
-            model="kit.minimax-m2.7-229b",
+            model="minimax",
         )
         from langchain_core.messages import HumanMessage, AIMessage
         payload = model._get_request_payload([
@@ -442,13 +448,20 @@ class TestInteriorToolImbalance:
 # ---------------------------------------------------------------------------
 
 class TestModelAwareTrailingAssistant:
+    """Family tokens, not catalog ids.
+
+    ``normalize_kit_messages`` selects the remedy by lowercase substring, so the
+    family token is the whole subject of these tests; a concrete id is named
+    only where one is actually in the catalog (``kit.mistral-small-4-119b-a8b``,
+    2026-09-20).
+    """
+
     def test_minimax_trailing_content_gets_user_nudge_not_continue_final(self):
         msgs = [
             {"role": "user", "content": "q"},
             {"role": "assistant", "content": "a real partial answer"},
         ]
-        out, cont = normalize_kit_messages(
-            msgs, model_name="kit.minimax-m2.7-229b")
+        out, cont = normalize_kit_messages(msgs, model_name="minimax")
         assert [m["role"] for m in out] == ["user", "assistant", "user"]
         assert out[1]["content"] == "a real partial answer"  # preserved
         assert cont is False
@@ -477,8 +490,7 @@ class TestModelAwareTrailingAssistant:
             {"role": "user", "content": "q"},
             {"role": "assistant", "content": ""},
         ]
-        out, cont = normalize_kit_messages(
-            msgs, model_name="kit.minimax-m2.7-229b")
+        out, cont = normalize_kit_messages(msgs, model_name="minimax")
         assert out == [{"role": "user", "content": "q"}]
         assert cont is False
 

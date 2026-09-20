@@ -1,10 +1,14 @@
 """Tests for TransientRetry's wiring into the LangChain ``ChatKIT`` surface.
 
 The retry core itself is covered in ``test_retry.py``. Here we verify that the
-model actually runs its four entry points under that core, that streaming retries
-only cover OPENING the stream, and that the two nested entry points
-(``_generate`` delegates to ``_stream`` under ``streaming=True``) do not multiply
-the attempt budget.
+model actually runs its four transport methods under that core, that streaming
+retries only cover OPENING the stream, and that nesting one entry point inside
+another does not multiply the attempt budget.
+
+These call ``_generate``/``_stream`` directly, so they pin the wrappers but say
+nothing about which of them a public call actually reaches. That routing — and
+the whole-call retry ``invoke()``/``ainvoke()`` get from it — is covered in
+``test_invoke_path.py``.
 
 Hermetic: the parent ``ChatOpenAI`` transport methods are monkeypatched and
 backoff runs on injected fake clocks, so no network and no wall-clock sleeping.
@@ -204,10 +208,13 @@ class TestStreamRetry:
 
 class TestNoNestedLadders:
     def test_generate_delegating_to_stream_runs_one_ladder(self, model, monkeypatch):
-        """Under streaming=True ChatOpenAI._generate calls self._stream.
+        """A ``_generate`` that delegates into ``self._stream`` runs one ladder.
 
         Both are wrapped, so without the re-entrancy guard the ladders would nest
-        and the attempt budget would multiply. Exactly one ladder must run.
+        and the attempt budget would multiply. Exactly one ladder must run. The
+        delegation is stubbed here (this fixture's model has ``streaming`` unset);
+        ``test_invoke_path.py`` covers the real one ChatKIT performs under
+        ``streaming=True``.
         """
         waits, sleep, _ = _fake_clocks()
         model._retry = TransientRetry(sleep=sleep)

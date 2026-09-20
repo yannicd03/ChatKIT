@@ -42,15 +42,18 @@ from .reasoning import (
 from .retry import (
     DEFAULT_BACKOFF_STEPS,
     DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_MAX_TIMEOUT_ATTEMPTS,
     NON_TRANSIENT_MARKERS,
     SHARED_RETRY,
     TRANSIENT_MARKERS,
     TransientRetry,
     create_with_retry,
+    is_timeout_error,
     is_transient_error,
+    is_transient_message,
 )
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # Names that require the `chatkit[langchain]` extra. Resolved lazily via
 # __getattr__ below so `import chatkit` never pulls in langchain-core/-openai.
@@ -73,8 +76,11 @@ __all__ = [
     "SHARED_RETRY",
     "create_with_retry",
     "is_transient_error",
+    "is_transient_message",
+    "is_timeout_error",
     "DEFAULT_BACKOFF_STEPS",
     "DEFAULT_MAX_ATTEMPTS",
+    "DEFAULT_MAX_TIMEOUT_ATTEMPTS",
     "TRANSIENT_MARKERS",
     "NON_TRANSIENT_MARKERS",
     "KIT_BASE_URL",

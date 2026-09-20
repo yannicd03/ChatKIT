@@ -32,13 +32,25 @@ def kit_client(api_key: Optional[str] = None, base_url: Optional[str] = None, **
     ``max_retries=0`` because :class:`~chatkit.retry.TransientRetry` owns retries —
     layering the SDK's own retries on top would double the backoff and hide the
     KIT-specific transient.
+
+    Any ``**openai_kwargs`` override the defaults, so a caller who wants a
+    different budget passes e.g. ``timeout=30.0`` (or an ``httpx.Timeout``).
     """
     kwargs = {
         "base_url": base_url or KIT_BASE_URL,
         "api_key": kit_api_key(api_key),
         # Structured timeout so a socket hang trips connect/read/write/pool budgets
-        # individually rather than blocking on a single bulk value.
-        "timeout": httpx.Timeout(connect=20.0, read=60.0, write=10.0, pool=5.0),
+        # individually rather than blocking on a single bulk value: connect/write/pool
+        # stay short because they are what catches a dead socket (a dropped VPN) fast.
+        #
+        # ``read`` is the odd one out. This surface is non-streaming, so read is a hard
+        # ceiling on *total generation time*, not on an idle socket — and a non-streamed
+        # KIT completion legitimately takes minutes. The old read=60.0 silently capped
+        # that. ORCA (ADR-035) measured even 120 s on the LangChain surface failing a
+        # whole benchmark cell 30/30 with "Request timed out." and standardised on 600 s,
+        # which is also where the endpoint's own gateway gives up (a 504 at 600 s — see
+        # the :mod:`chatkit.reasoning` module docstring).
+        "timeout": httpx.Timeout(connect=20.0, read=600.0, write=10.0, pool=5.0),
         "max_retries": 0,
     }
     kwargs.update(openai_kwargs)

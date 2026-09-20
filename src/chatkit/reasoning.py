@@ -38,7 +38,16 @@ instead was measured and **rejected**: at 16000 the same four prompts took
 **Inbound** — surface ``reasoning_content`` on ``additional_kwargs`` so it is at
 least visible, promote it into ``content`` when the model finished normally but
 left ``content`` empty, and log a pointed warning when the budget was starved so
-the next reader is not left staring at a JSON parse error.
+the next reader is not left staring at a JSON parse error. Promotion is skipped
+whenever the turn carries a **tool call**: ``content=""`` plus
+``tool_calls=[...]`` plus ``finish_reason="tool_calls"`` is the shape of a
+perfectly normal ReAct hop, not of a model answering inside its reasoning
+channel — the tool call *is* the answer. Promoting there dumped the chain of
+thought into ``content`` on *every* tool-calling turn of a reasoning model, and
+in a multi-agent loop that monologue re-entered the message history on each hop
+(token inflation, and traces an LLM judge later reads as if they were the
+answer). The reasoning is still surfaced on ``additional_kwargs``; only the
+promotion and its flag are withheld.
 """
 from __future__ import annotations
 
@@ -123,6 +132,29 @@ def extract_reasoning_content(obj: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _has_tool_calls(msg: Any, finish_reason: Optional[str]) -> bool:
+    """True if this turn's answer is a tool call rather than text.
+
+    Checked across every shape the answer can arrive in, because the two call
+    sites hand in different objects: a finished ``AIMessage`` exposes
+    ``tool_calls`` / ``invalid_tool_calls``, a streaming ``AIMessageChunk``
+    accumulator exposes ``tool_call_chunks``, and the legacy OpenAI shapes
+    (``additional_kwargs["tool_calls"]``, ``additional_kwargs["function_call"]``)
+    are what ``langchain-openai`` leaves behind for calls it could not parse into
+    the typed lists. ``finish_reason`` is consulted last and on its own merit: it
+    is the endpoint's own statement that the completion ended in a call.
+    """
+    if finish_reason in ("tool_calls", "function_call"):
+        return True
+    for attr in ("tool_calls", "tool_call_chunks", "invalid_tool_calls"):
+        if getattr(msg, attr, None):
+            return True
+    kwargs = getattr(msg, "additional_kwargs", None)
+    if isinstance(kwargs, Mapping):
+        return bool(kwargs.get("tool_calls") or kwargs.get("function_call"))
+    return False
+
+
 def apply_reasoning_content(
     msg: Any,
     reasoning: str,
@@ -144,6 +176,16 @@ def apply_reasoning_content(
     * ``content`` empty and ``finish_reason == "length"`` → budget starvation.
       Nothing can be recovered, so log the diagnosis pointing at the real cause.
 
+    Never promotes when the turn carries a **tool call** (in any of the shapes
+    :func:`_has_tool_calls` knows). ``content=""`` with ``tool_calls=[...]`` and
+    ``finish_reason="tool_calls"`` is what every ordinary ReAct hop looks like:
+    the model did not answer inside its reasoning channel, it called a tool, and
+    the call is the answer. The reasoning is still recorded on
+    ``additional_kwargs``; the promotion, the flag and the "promoting" log line
+    are all withheld. A tool call cut off by ``finish_reason == "length"`` gets
+    its own warning — its arguments may be truncated, which is a real failure,
+    but not the budget-starvation one and not one a monologue can stand in for.
+
     Returns the text promoted into ``content``, or ``None`` if nothing was
     promoted. Mutates ``msg`` in place. Safe to call with ``reasoning=""``.
     """
@@ -156,6 +198,22 @@ def apply_reasoning_content(
             kwargs[REASONING_CONTENT_KEY] = reasoning
 
     if has_content:
+        return None
+
+    if _has_tool_calls(msg, finish_reason):
+        if finish_reason == "length":
+            logger.warning(
+                "[ChatKIT] %s hit max_tokens (%s) while emitting a tool call: the "
+                "call is truncated and its arguments may be incomplete (%d chars of "
+                "reasoning_content came with it). Raise max_tokens or lower "
+                "reasoning_effort — the reasoning channel is not a substitute for "
+                "the call, so nothing is promoted.",
+                model_name or "the model",
+                max_tokens if max_tokens is not None else "unset",
+                len(reasoning),
+            )
+        # An ordinary tool-calling turn: empty content is correct here, and it
+        # happens on every hop, so it is deliberately not logged.
         return None
 
     if finish_reason == "length":

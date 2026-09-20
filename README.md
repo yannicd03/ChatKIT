@@ -1,9 +1,18 @@
 # ChatKIT
 
 Client library for the **KIT ki-toolbox** endpoint (`ki-toolbox.scc.kit.edu`) —
-the SCC's vLLM-backed, OpenAI-compatible gateway to open models like
-`kit.qwen3.5-397b-A17b`, `kit.mistral-small-4-119b-a8b`, `kit.minimax-m2.7-229b`,
-and `kit.gemma4-31b-it`.
+the SCC's vLLM-backed, OpenAI-compatible gateway to open models. On 2026-09-20
+the `kit.*` chat models it served were `kit.deepseek-v4-flash`, `kit.glm-5.3`
+and `kit.mistral-small-4-119b-a8b`, alongside the server-side aliases
+`alias.{simple,medium,complex}-{local,gpt,claude}`, `standard-local` and
+`standard-extern`.
+
+**The catalog churns**, and a retired id answers `Model not found` rather than
+degrading gracefully — `kit.qwen3.5-397b-A17b`, `kit.gpt-oss-120b`,
+`kit.gemma4-31b-it` and `kit.minimax-m2.7-229b` were all served earlier in 2026
+and are gone. chatkit is built for that: the model-specific repairs match model
+*families* by name substring rather than by catalog id, and `KIT_DEFAULT_MODEL`
+re-pins the default for the raw surface without waiting for a release.
 
 Two independent surfaces share one retry core:
 
@@ -28,7 +37,7 @@ print(resp.choices[0].message.content)
 # LangChain / LangGraph — requires `chatkit[langchain]`
 from chatkit import get_kit_model
 
-llm = get_kit_model("kit.qwen3.5-397b-A17b")   # reads KIT_API_KEY from env
+llm = get_kit_model("kit.deepseek-v4-flash")   # reads KIT_API_KEY from env
 print(llm.invoke("Say hi in one word.").content)
 ```
 
@@ -45,12 +54,22 @@ uv add "chatkit[langchain] @ git+https://github.com/yannicd03/ChatKIT.git"
 uv pip install -e ".[langchain,test]"
 ```
 
-Requires Python ≥ 3.10. The `chatkit[langchain]` extra additionally requires
-`langchain-core ≥ 1.0` and `langchain-openai ≥ 0.3.35`. Set `KIT_API_KEY` in your
-environment (or pass `api_key=...`), and be on the KIT VPN.
+Requires Python ≥ 3.10 and `openai ≥ 1.55.3` (earlier releases pass `proxies=`
+to `httpx.Client`, which httpx 0.28 removed). The `chatkit[langchain]` extra
+additionally requires `langchain-core ≥ 1.0, < 2` and
+`langchain-openai ≥ 1.0, < 2`; the upper bounds are deliberate, since chatkit
+overrides private `ChatOpenAI`/`BaseChatModel` API and a 2.x major has to be a
+tested decision rather than a resolver surprise.
+
+**A KIT key is a hard requirement.** Set `KIT_API_KEY` in your environment or
+pass `api_key=...`: with neither, `ChatKIT(...)`, `get_kit_model(...)` and
+`kit_client()` raise `KeyError` at construction time, naming the variable.
+`OPENAI_API_KEY`, `OPENAI_API_BASE` and `OPENAI_BASE_URL` are **never read** —
+so a bare `ChatKIT(model=...)` targets KIT, not `api.openai.com`, and an OpenAI
+credential can never be shipped to the KIT host. And be on the KIT VPN.
 
 > **Upgrading from v0.1.0?** v0.1.0 declared `langchain-core`/`langchain-openai`
-> as hard dependencies. From the next release those move to the optional
+> as hard dependencies. Since v1.0.0 they live in the optional
 > `langchain` extra — **consumers using `get_kit_model`, `ChatKIT`,
 > `make_chat_kit_class`, `normalize_kit_messages`, or `salvage_tool_calls` must
 > switch their dependency to `chatkit[langchain]`** when moving past the pinned
@@ -79,30 +98,81 @@ from chatkit import kit_client, kit_chat_create, TransientRetry
 client = kit_client()                 # or kit_client(api_key=..., base_url=...)
 retry = TransientRetry()              # share one instance across calls to keep
                                        # the backoff level persistent
-resp = kit_chat_create(client, retry=retry, model="kit.qwen3.5-397b-A17b",
+resp = kit_chat_create(client, retry=retry, model="kit.deepseek-v4-flash",
                         messages=[{"role": "user", "content": "hi"}])
 ```
 
 ### Retry core: `TransientRetry`
 
-Stepped, self-resetting backoff shared by both surfaces. The backoff level
-climbs on each consecutive transient failure (across calls, not just within
-one) and resets to 0 on the first success — so a flaky endpoint is waited out
-with ever-longer pauses, and a recovered endpoint is served promptly again.
+Stepped, self-resetting backoff shared by both surfaces. The backoff level lives
+on the `TransientRetry` instance, climbs **once per outage wave** and resets to 0
+on the first success — so a flaky endpoint is waited out with ever-longer pauses,
+and a recovered endpoint is served promptly again.
 
-Transient detection is message-marker based (not just HTTP status), because
-KIT's `"Open WebUI: Server Connection Error"` arrives as a 200/400-with-error-body
-rather than a clean 5xx — the OpenAI SDK's own status-code-based retries miss it
-entirely, which is the reason this layer exists. Auth/permission errors
-(`401`, `403`, invalid API key) short-circuit to non-transient even if a
-transient-looking token also appears in the message.
+Per *wave*, not per failure, is the part that matters under concurrency: an
+attempt remembers the level it started at, waits that step, and raises the shared
+level to just past it. Eight concurrent callers hitting one endpoint blip
+therefore all wait 2 s and leave the level at 1, while one caller failing eight
+times in a row still walks 2, 5, 10, … up the ladder across calls. Giving up
+never steals a rung, and a *non-transient* failure leaves the ramp untouched — a
+deterministic error says nothing about the endpoint's health.
+
+Transient detection takes the **first decisive verdict** while walking the
+exception chain (`__cause__`/`__context__`, bounded at 10 links, because the
+OpenAI SDK wraps httpx errors one or two levels down):
+
+1. **HTTP status**, when one is known — from a `status_code` attribute, a
+   `response.status_code`, or the SDK's `Error code: NNN` message prefix.
+   401/403 never retry; 408/425/429 and 5xx always do; **any other 4xx retries
+   only when the body carries a gateway/upstream connection phrase**. That
+   carve-out is the reason this layer exists: KIT's Open WebUI front end wraps an
+   upstream blip in an error body under a non-5xx status
+   (`Error code: 400 - {'detail': 'Open WebUI: Server Connection Error'}`), which
+   the OpenAI SDK's own status-based retries miss entirely — while
+   `400 … maximum context length is 150000 tokens` stays correctly fatal.
+2. **Exception type**, matched by class name across the MRO (no imports, so the
+   module stays pure stdlib): the openai, httpx, aiohttp and builtin
+   connection/timeout families.
+3. **Message phrases**, with bare status numbers matched as whole tokens — a
+   request id like `a401f` is not a 401.
+
+Auth/permission still wins over a transient-looking token in the same message.
+`is_transient_message(text)` applies the same status and phrase rules to a bare
+string, for consumers that read errors back out of logs or result files rather
+than catching them.
 
 ```python
-from chatkit import TransientRetry, is_transient_error
+from chatkit import TransientRetry, is_transient_error, is_timeout_error
 
-retry = TransientRetry()               # steps: 2s, 5s, 10s, 20s, 40s, 80s, 160s, 300s
+retry = TransientRetry(
+    steps=(2.0, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0),  # the default ladder
+    max_attempts=10,           # total attempts per call
+    max_timeout_attempts=3,    # TIMED-OUT attempts per call, counted within the above
+    max_elapsed=None,          # optional wall-clock budget for the whole call
+    jitter=0.0,                # 0.25 scales each wait by U[0.75, 1.25]
+    rng=None,                  # source of floats in [0, 1) for the jitter
+    is_transient=is_transient_error,  # whether to retry at all
+    is_timeout=is_timeout_error,      # which failures spend the timeout budget
+)
 result = retry.run(lambda: some_call(), on_retry=lambda exc, attempt, wait: ...)
 ```
+
+When the retry gives up it re-raises the **original** exception — callers
+dispatch on its type and re-classify its message downstream — and attaches the
+reason with `BaseException.add_note`, readable as `exc.__notes__` and printed
+under the traceback. (Python 3.11+; on 3.10 the note is simply absent.)
+
+**The timeout budget, and why it is separate.** Every retryable failure spends
+`max_attempts`, but a *timeout* also spends the much smaller
+`max_timeout_attempts` (default 3). A refused connection fails in milliseconds;
+a timeout burns the full client timeout before it is even observed, so the two
+cost wildly different amounts of wall clock. With `timeout=600` and the default
+un-jittered ladder, a request that always times out costs
+`10 × 600 s + 917 s` of backoff ≈ **115 min** under `max_attempts` alone, versus
+`3 × 600 s + 7 s` ≈ **30 min** with the timeout budget — and the evidence
+downstream (ORCA, ADR-035) is that a workload which times out keeps timing out,
+so the extra seven attempts buy nothing. Pass `is_timeout=lambda exc: False` to
+opt out and let `max_attempts` govern alone.
 
 ### LangChain surface: `get_kit_model()` / `ChatKIT`
 
@@ -149,9 +219,12 @@ Wired into **both** the non-streaming (`_create_chat_result`) and streaming
 and `kit.*` ids resolve.
 
 > **Honest scope:** on the KIT endpoint, vLLM parses tool calls **server-side**
-> into the structured field, so for the KIT models observed to date
-> (`kit.qwen3.5-397b-A17b`, `kit.gpt-oss-120b`) this layer is **dormant
-> defense-in-depth**. It's here so that pointing ChatKIT at a KIT-served model
+> into the structured field. On the KIT models observed when this was written
+> (2026-07, chatkit v0.1.0: `kit.qwen3.5-397b-A17b` and `kit.gpt-oss-120b`, both
+> since retired from the catalog) this layer never fired — an observation with a
+> date on it, not a standing property of today's catalog, which has not been
+> re-probed for inline leakage. Treat it as **dormant defense-in-depth**.
+> It's here so that pointing ChatKIT at a KIT-served model
 > that *does* leak inline markup (gemma/minimax/mistral/deepseek remain
 > unverified on KIT) just works. The verified inline-leak observations come from
 > the OpenRouter serving path; the parsers are carried over unchanged.
@@ -161,25 +234,62 @@ and `kit.*` ids resolve.
 `ChatKIT` runs `_generate`, `_agenerate`, `_stream`, and `_astream` under the same
 `TransientRetry` stepped-backoff core as the raw SDK surface, via the process-wide
 `SHARED_RETRY` instance by default — KIT's characteristic failure is endpoint-wide
-(VPN drop, vLLM restart), not per-model, so sharing one ramp means a second caller
-hitting a dead endpoint waits the already-escalated interval instead of restarting
-at 2 s. Pass `retry=TransientRetry()` to `get_kit_model()` for an independent
-ladder, or `retry=False` to disable it (falling back to whatever `max_retries` the
-SDK is given).
+(VPN drop, vLLM restart), not per-model, so sharing one ramp means a caller that
+hits an endpoint already known to be down waits the escalated interval instead of
+restarting the ladder at 2 s. The ramp advances once per outage **wave**, not once
+per caller in it, and `SHARED_RETRY` — the instance concurrent callers actually
+share — jitters every wait by **±25 %** so a herd that failed together does not
+wake together and re-hit the recovering endpoint in lockstep. An explicit
+`retry=TransientRetry()` gives an independent, **un-jittered** ladder (exact,
+reproducible waits); `retry=False` disables retry entirely (falling back to
+whatever `max_retries` the SDK is given).
 
 Because `TransientRetry` owns retries here, `get_kit_model()`'s own `max_retries`
 defaults to **0** — layering the SDK's own retries on top would double the backoff
 and hide the failure, the same rationale `kit_client()` already used.
 
-**Streaming retry is scoped to opening the stream** — up to and including the
-first chunk, which is what forces the request. A transient failure *after* the
-first chunk is not retried, since re-running would duplicate already-emitted text;
-it propagates as a normal exception instead. This covers the common KIT failure
-shape anyway — connection-refused / VPN-down / "Open WebUI: Server Connection
-Error" all happen before byte one.
+**How much of a call is retried depends on the entry point.** The rule is: retry
+the whole call exactly when nobody can have observed partial output.
 
-A `contextvars`-based re-entrancy guard prevents a nested retry ladder when
-`_generate` delegates into `_stream` under `streaming=True`.
+| You call | Routed to | Retry scope |
+|---|---|---|
+| `invoke()` / `ainvoke()` — and every LangGraph node that returns a message | `_generate` / `_agenerate` | **whole call**: a failure *anywhere*, mid-stream included, re-runs cleanly |
+| `.stream()` / `.astream()` (an explicit `stream=` kwarg) | `_stream` / `_astream` | **open only**: through the first chunk, which is what forces the request |
+| LangGraph `stream_mode="messages"`, `astream_events` (a `_StreamingCallbackHandler` on the run manager) | `_stream` / `_astream` | **open only** |
+
+Mid-stream failures on the open-only paths propagate as normal exceptions,
+because re-running a partly-delivered response would duplicate tokens the caller
+already has. On the buffered path there is nothing to duplicate — the response is
+assembled inside the retried call — which is what makes retrying a dropped
+connection *after* byte one safe there. That case is not exotic: the failures
+that drove this were `httpx.RemoteProtocolError: peer closed connection without
+sending complete message body (incomplete chunked read)` and
+`APIConnectionError: … Response payload is not completed`, both of which arrive
+**after** the endpoint has started answering.
+
+> **If you stream every call, you opt out of whole-call retry.** Asking for
+> `stream_mode="messages"` is how ChatKIT is told someone is consuming tokens
+> live; it cannot tell that nobody is. A batch or benchmark driver that requests
+> token streaming and then discards the tokens gets open-only retry on every
+> call. Use `"updates"` (or any non-token mode) where the tokens are not read.
+>
+> On the buffered path, note also that a plain
+> `BaseCallbackHandler.on_llm_new_token` does **not** fire per token: the stream
+> is folded inside `ChatKIT._generate`, and langchain-core only emits per-token
+> callbacks on the branch that iterates `_stream` itself. `.stream()` and the
+> handlers LangGraph attaches for token modes are unaffected.
+
+`self.streaming` still reaches the wire on the buffered path — the streaming
+transport is what prevents "peer closed connection" on long responses in the
+first place. That does not happen for free: langchain-openai 1.x **dropped** the
+old `if self.streaming: return generate_from_stream(self._stream(...))` branch
+from `_generate`, while `_default_params` still puts `"stream": self.streaming`
+into the payload, so an inherited `_generate` would post a streaming request and
+then hand the SDK `Stream` object to `_create_chat_result`, which dies on
+`.model_dump()`. `ChatKIT._generate` therefore folds `self._stream` through
+`generate_from_stream` itself, and a `contextvars`-based re-entrancy guard
+(`_IN_RETRY`) keeps that inner `_stream` from starting a second retry ladder
+inside the outer one.
 
 #### 4. Reasoning models: budget defaults + `reasoning_content` repair
 
@@ -193,6 +303,7 @@ against 1.1.0 and 1.3.5). Two things break as a result:
 |---|---|
 | `AIMessage(content="")`, `finish_reason="length"` | the reasoning ran past `max_tokens` and the answer never started |
 | `AIMessage(content="")`, `finish_reason="stop"` | the model answered *inside* the reasoning channel and LangChain dropped it |
+| `AIMessage(content="")`, `finish_reason="tool_calls"`, `tool_calls=[…]` | **nothing is wrong** — this is an ordinary ReAct hop and the tool call *is* the answer |
 
 Measured on `kit.glm-5.3` (2026-09-07, 6-15 KB LLM-judge prompts,
 `temperature=0.1`, `max_tokens=3000`): **3 of 4 prompts** came back with
@@ -220,12 +331,31 @@ latency for depth (and budget `max_tokens` accordingly).
 **Inbound — the channel is surfaced, never silently swallowed.** On both the
 streaming and non-streaming paths `reasoning_content` is attached to
 `additional_kwargs["reasoning_content"]`. If `content` is empty on a *completed*
-generation, the reasoning is promoted into `content` and flagged with
-`additional_kwargs["reasoning_promoted"]`, so a caller reading only `.content`
-still gets the answer. A **truncated** chain of thought (`finish_reason="length"`)
-is deliberately *not* promoted — half a monologue is not an answer — but it does
-log a warning naming `max_tokens` and `reasoning_effort`, so the next reader is
-not left staring at a JSON parse error.
+generation, the reasoning is promoted into `content`, so a caller reading only
+`.content` still gets the answer. A **truncated** chain of thought
+(`finish_reason="length"`) is deliberately *not* promoted — half a monologue is
+not an answer — but it does log a warning naming `max_tokens` and
+`reasoning_effort`, so the next reader is not left staring at a JSON parse error.
+
+Two carve-outs, both load-bearing:
+
+- **A turn carrying a tool call is never promoted.** `content=""` with
+  `tool_calls=[…]` and `finish_reason="tool_calls"` is what every ordinary ReAct
+  hop looks like: the model did not answer inside its reasoning channel, it
+  called a tool. Promoting there dumped the monologue into `content` on *every*
+  tool-calling turn of a reasoning model, and in a multi-agent loop that text
+  re-entered the message history on each hop (token inflation, plus traces an
+  LLM judge later reads as if they were the answer). The reasoning is still
+  recorded on `additional_kwargs`; only the promotion and its flag are withheld.
+  A tool call cut off by `finish_reason="length"` gets its own warning: its
+  arguments may be truncated, which is a real failure — just not one a monologue
+  can stand in for.
+- **The `additional_kwargs["reasoning_promoted"]` flag is set only on the
+  non-streaming path** (`streaming=False`, via `_create_chat_result`). Under the
+  default `streaming=True` the final message is assembled from chunks, and the
+  promotion is delivered as one extra content chunk — the text arrives, the flag
+  does not. Detect promotion by comparing `.content` against
+  `additional_kwargs["reasoning_content"]` if you need it under streaming.
 
 Which models this applies to is a **measured list, not a guess**: every
 chat-capable model in the KIT catalog was probed on 2026-09-07 and only the GLM
@@ -238,13 +368,28 @@ returned `reasoning_content=""` and are byte-identical before and after.
 
 - `streaming=True` by default — prevents `httpx.RemoteProtocolError: peer closed
   connection` on long responses.
-- Conservative `timeout`. `max_retries` defaults to `0` — see "Transient-error
-  retry" above.
-- A **fail-fast VPN preflight**: a 5 s socket probe to `ki-toolbox.scc.kit.edu`
-  raises a clear *"are you connected to the KIT VPN?"* instead of a confusing
-  hang. Note this is a *liveness* check only — it does **not** verify your
-  per-user KIT budget, which is metered separately and can be exhausted while
-  the host is perfectly reachable.
+- **`timeout` defaults to 600 s** (`get_kit_model`), and the raw surface uses the
+  same number for its `read` budget. Not a round number picked for comfort: 600 s
+  is where KIT's own gateway gives up (it answers a 504 there), so a larger value
+  buys nothing, and the old defaults were measurably destructive — downstream
+  (ORCA ADR-035, 2026-08-27) a ~148k-prompt-token supervisor workload exceeded
+  120 s on 30 of 30 questions and then on three full retry rounds, ~11 h of wall
+  clock producing no data, logged only as "Request timed out." On the raw
+  surface `read` is a ceiling on *total generation time* (that surface does not
+  stream), so its old 60 s silently capped every long completion.
+  `max_retries` defaults to `0` — see "Transient-error retry" above.
+- A **fail-fast reachability preflight**: a 5 s socket probe to the host and port
+  of the **effective `base_url`** — the host the request will actually go to, so
+  an overridden base URL is checked and a healthy mirror is not refused because
+  KIT happens to be down. Up to **3 attempts 1 s apart** (one dropped SYN used to
+  end a long run with a "VPN?" message that was simply untrue), and a **success
+  is memoised for 60 s per `host:port`**, so building many models costs one
+  connect. Failures are deliberately not cached — a VPN that comes back must be
+  usable at once. The *"are you connected to the KIT VPN?"* wording appears only
+  when the unreachable host is KIT's; any other host reports itself and the
+  underlying error. Note this is a *liveness* check only — it does **not** verify
+  your per-user KIT budget, which is metered separately and can be exhausted
+  while the host is perfectly reachable.
 
 ## API
 
@@ -255,9 +400,12 @@ from chatkit import (
     kit_chat_create,        # chat.completions.create() + stepped-backoff retry
     kit_api_key,            # resolve KIT_API_KEY (explicit arg > env), raises if unset
     TransientRetry,         # the stepped, self-resetting backoff core
+    SHARED_RETRY,           # the process-wide instance ChatKIT uses by default
     create_with_retry,      # generic client.chat.completions.create() + retry
-    is_transient_error,     # message-marker transient-vs-deterministic classifier
-    DEFAULT_BACKOFF_STEPS, DEFAULT_MAX_ATTEMPTS,
+    is_transient_error,     # status -> type -> phrase classifier, over the exc chain
+    is_transient_message,   # the same rules applied to a bare error STRING
+    is_timeout_error,       # which transients spend the separate timeout budget
+    DEFAULT_BACKOFF_STEPS, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_TIMEOUT_ATTEMPTS,
     TRANSIENT_MARKERS, NON_TRANSIENT_MARKERS,
     KIT_BASE_URL, KIT_VPN_HOST, KIT_API_KEY_ENV, DEFAULT_KIT_MODEL,
 )
@@ -307,12 +455,36 @@ and forwards the rest to `chat.completions.create` (defaulting `model` to
   chain of thought, which for a scoring or judging task is a quality trade — not
   a free win. If you need deep reasoning, pass a higher effort *and* raise
   `max_tokens`, and expect minutes per call.
-- `ChatKIT` streaming retry only covers opening the stream (through the first
-  chunk); a transient failure after that point is not retried and propagates
-  normally, to avoid duplicating already-emitted text — see "Transient-error
-  retry" above.
+- **The token-streaming entry points keep open-only retry** — `.stream()`,
+  `.astream()`, LangGraph `stream_mode="messages"` and `astream_events`. A
+  transient failure after the first chunk propagates rather than being retried,
+  to avoid duplicating already-emitted text. Buffered callers (`invoke()` /
+  `ainvoke()`) get whole-call retry; see "Transient-error retry" above, including
+  what that means for a driver that streams calls nobody reads.
+- **A request that keeps timing out is abandoned after 3 attempts**, by design
+  (`max_timeout_attempts`), not after `max_attempts`. If your workload is
+  legitimately slow rather than flaky, raise `timeout` — raising the retry budget
+  only multiplies the wait.
+- **The streaming path does not surface `additional_kwargs["reasoning_promoted"]`.**
+  The promotion itself happens (as an extra content chunk), but the flag is set
+  only by the non-streaming `_create_chat_result`, so under the default
+  `streaming=True` it never reaches the caller.
+- **Model-family detection is name-substring based, so server-side aliases
+  cannot be matched to a family.** `is_reasoning_model`, the normalizer's
+  strict-template remedies and the salvage parsers all test lowercase substrings
+  of the model id (`REASONING_MODEL_MARKERS` is `("glm", "complex-local")`; the
+  normalizer keys on `mistral`/`minimax`; the salvage registry on
+  `gemma`/`minimax`/`qwen`/`deepseek`). An id that names no family — `standard-local`,
+  `standard-extern`, `alias.simple-local`, `alias.medium-local` — therefore gets
+  none of those repairs, even when the alias routes server-side to a model that
+  needs them. `alias.complex-local` is the one exception, and only because it was
+  probed to route to GLM on 2026-09-07 and is hardcoded in
+  `REASONING_MODEL_MARKERS`. If a family-specific fix matters to you, **pin a
+  concrete model id** rather than an alias. This is an open limitation: nothing
+  in the id tells chatkit what an alias routes to, and chatkit does not ask the
+  endpoint.
 
-## Development
+## Development / CI
 
 ```bash
 uv sync --extra langchain --extra test
@@ -329,6 +501,43 @@ uv pip install . pytest        # no `langchain` extra
 python -c "import chatkit; chatkit.kit_client"      # OK
 python -c "import chatkit; chatkit.get_kit_model"   # raises ImportError, clear message
 ```
+
+**Why CI tests more than one resolution.** chatkit subclasses
+`langchain_openai.ChatOpenAI` and overrides *private* API — `_generate`,
+`_agenerate`, `_stream`, `_astream`, `_should_stream`, `_get_request_payload`,
+`_create_chat_result`, `_convert_chunk_to_generation_chunk` — and imports
+`langchain_core.tracers._streaming._StreamingCallbackHandler`. An upstream change
+to any of those is a silent breakage here, so `.github/workflows/ci.yml` tests
+the floor, the lock, the downstream pin and the bleeding edge. The suite is
+hermetic (no network, no secrets) and runs in seconds; it fires on pushes to
+`main`, on pull requests, on demand, and weekly, so upstream drift surfaces even
+when nobody pushes.
+
+| Job | What it pins |
+|---|---|
+| `locked` | the committed `uv.lock`, on Python 3.10 / 3.11 / 3.12 / 3.13 |
+| `orca-pinned` | the downstream production stack: `langchain-core==1.1.0`, `langchain-openai==1.1.0`, `openai==2.6.1` on Python 3.12, asserted to have actually stuck |
+| `lowest-direct` | the declared floors proven rather than asserted (`--resolution lowest-direct`, Python 3.10) |
+| `latest` | highest Python, `--upgrade` resolution — expected to be the first job to go red |
+| `core-only` | no `langchain` extra at all: `import chatkit` and the raw surface must work on `openai` + `httpx`, the lazy `__getattr__` gate must raise a helpful `ImportError`, and the five langchain-free test modules must pass |
+| `build` | `uv build`, then install the built wheel and import it from site-packages |
+
+`BaseChatModel._should_stream` differs between langchain-core 1.1.0 and the
+version in the lock, which is exactly how a retry defect once hid for weeks —
+so **`orca-pinned` must track the consumer's lock**. When ORCA bumps langchain,
+bump the pins in the workflow first and make the change deliberate. The workflow
+is also the reason the `langchain` extra carries `<2` upper bounds: moving to a
+2.x major has to be a tested decision, not a resolver upgrade.
+
+**On the package name.** `chatkit` on PyPI is a placeholder reserved by OpenAI
+staff and is *not* this project; there is no PyPI release to install. Consume
+releases as git tags:
+
+```bash
+uv add "chatkit[langchain] @ git+https://github.com/yannicd03/ChatKIT.git@v1.3.0"
+```
+
+Changes per release are listed in [CHANGELOG.md](./CHANGELOG.md).
 
 ## License
 

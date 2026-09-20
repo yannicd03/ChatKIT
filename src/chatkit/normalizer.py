@@ -1,10 +1,13 @@
 """Repair message sequences that strict vLLM chat templates reject.
 
-Some models the KIT endpoint serves (notably ``kit.mistral-small-4-119b-a8b``
-and ``kit.minimax-m2.7-229b``) ship strict Jinja chat templates that enforce
-OpenAI's canonical message ordering. The lenient templates (gpt-oss, gemma,
-qwen) tolerate the sequences multi-step / multi-agent processors emit; the
-strict ones 400 with one of these complaints:
+Some model FAMILIES the KIT endpoint serves ship strict Jinja chat templates
+that enforce OpenAI's canonical message ordering: ``mistral`` (in the catalog as
+``kit.mistral-small-4-119b-a8b`` on 2026-09-20) and ``minimax`` (observed as
+``kit.minimax-m2.7-229b``, since retired from the catalog — the remedy stays,
+because families are matched by name substring rather than by catalog id, so a
+future minimax id resolves without a code change). The lenient templates
+(gpt-oss, gemma, qwen) tolerate the sequences multi-step / multi-agent
+processors emit; the strict ones 400 with one of these complaints:
 
   * "Message has tool role, but there was no previous assistant message with a
     tool call!" — a ``tool`` message whose parent assistant (the one that

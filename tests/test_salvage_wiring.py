@@ -29,9 +29,13 @@ def ChatKIT():
 @pytest.fixture
 def gemma_model(ChatKIT):
     # No network is touched by the salvage helpers; a dummy key is fine.
+    # The model id is the bare FAMILY token: salvage resolves parsers by
+    # lowercase substring, so naming a concrete catalog id here would only pin
+    # the test to a catalog that churns. ``test_tool_call_parsers.py`` covers
+    # the ``kit.*``-spelling resolution separately.
     return ChatKIT(
         api_key="sk-test", base_url="https://example.invalid/v1",
-        model="kit.gemma4-31b-it",
+        model="gemma",
     )
 
 
@@ -42,7 +46,7 @@ def gemma_model(ChatKIT):
 class TestNonStreamingSalvage:
     def test_fills_empty_tool_calls_from_inline_markup(self):
         msg = AIMessage(content='Step 1.\n<call:f arg="v" />', tool_calls=[])
-        _salvage_into_message("kit.gemma4-31b-it", msg)
+        _salvage_into_message("gemma", msg)
         assert len(msg.tool_calls) == 1
         assert msg.tool_calls[0]["name"] == "f"
         assert msg.tool_calls[0]["args"] == {"arg": "v"}
@@ -52,13 +56,13 @@ class TestNonStreamingSalvage:
         existing = {"name": "real", "args": {"x": 1},
                     "id": "call_existing", "type": "tool_call"}
         msg = AIMessage(content="<call:would_salvage />", tool_calls=[existing])
-        _salvage_into_message("kit.gemma4-31b-it", msg)
+        _salvage_into_message("gemma", msg)
         assert msg.tool_calls == [existing]
         assert msg.content == "<call:would_salvage />"
 
     def test_noop_on_plain_text(self):
         msg = AIMessage(content="just a normal answer", tool_calls=[])
-        _salvage_into_message("kit.qwen3.5-397b-A17b", msg)
+        _salvage_into_message("qwen", msg)
         assert msg.tool_calls == []
         assert msg.content == "just a normal answer"
 
@@ -117,14 +121,14 @@ class TestStreamingSalvage:
 class TestGetKitModel:
     def test_builds_model_without_preflight(self):
         model = get_kit_model(
-            "kit.qwen3.5-397b-A17b", api_key="sk-test", preflight=False,
+            "kit.deepseek-v4-flash", api_key="sk-test", preflight=False,
         )
-        assert model.model_name == "kit.qwen3.5-397b-A17b"
+        assert model.model_name == "kit.deepseek-v4-flash"
         assert model.streaming is True
 
     def test_streaming_can_be_disabled(self):
         model = get_kit_model(
-            "kit.qwen3.5-397b-A17b", api_key="sk-test",
+            "kit.deepseek-v4-flash", api_key="sk-test",
             preflight=False, streaming=False,
         )
         assert model.streaming is False

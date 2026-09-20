@@ -26,6 +26,31 @@ class _Msg:
         self.additional_kwargs = additional_kwargs if additional_kwargs is not None else {}
 
 
+class _ToolMsg(_Msg):
+    """``_Msg`` plus whichever tool-call attribute a LangChain message exposes.
+
+    ``AIMessage`` carries ``tool_calls`` / ``invalid_tool_calls``, a streamed
+    ``AIMessageChunk`` accumulator carries ``tool_call_chunks``; both are set here
+    by name so one stand-in covers every shape.
+    """
+
+    def __init__(self, content="", additional_kwargs=None, **tool_attrs):
+        super().__init__(content, additional_kwargs)
+        for name, value in tool_attrs.items():
+            setattr(self, name, value)
+
+
+_A_TOOL_CALL = {"name": "lookup_machine_state", "args": {"id": 7}, "id": "call_1"}
+_A_TOOL_CALL_CHUNK = {
+    "name": "lookup_machine_state", "args": '{"id": 7}', "id": "call_1",
+    "index": 0, "type": "tool_call_chunk",
+}
+_A_RAW_TOOL_CALL = {
+    "id": "call_1", "type": "function",
+    "function": {"name": "lookup_machine_state", "arguments": '{"id": 7}'},
+}
+
+
 # ---------------------------------------------------------------------------
 # Model classification
 # ---------------------------------------------------------------------------
@@ -154,3 +179,84 @@ class TestApplyReasoningContent:
         assert apply_reasoning_content(msg, "", "stop") is None
         assert msg.content == "plain answer"
         assert msg.additional_kwargs == {}
+
+
+# ---------------------------------------------------------------------------
+# Tool-calling turns: the reasoning is surfaced but never becomes the answer
+# ---------------------------------------------------------------------------
+
+class TestApplyReasoningContentWithToolCalls:
+    """``content=""`` + a tool call is a normal ReAct hop, not a hidden answer.
+
+    Before the guard, a reasoning model's every tool-calling turn had its chain
+    of thought promoted into ``content`` and flagged ``reasoning_promoted``, and
+    the monologue then re-entered the message history on each hop of a
+    multi-agent loop.
+    """
+
+    #: The shapes a tool call reaches ``apply_reasoning_content`` in.
+    SHAPES = {
+        "typed_tool_calls": (dict(tool_calls=[_A_TOOL_CALL]), "tool_calls"),
+        "streaming_chunks": (dict(tool_call_chunks=[_A_TOOL_CALL_CHUNK]), "tool_calls"),
+        "invalid_tool_calls": (dict(invalid_tool_calls=[_A_TOOL_CALL]), "tool_calls"),
+        "legacy_additional_kwargs": (
+            dict(additional_kwargs={"tool_calls": [_A_RAW_TOOL_CALL]}), None),
+        "legacy_function_call": (
+            dict(additional_kwargs={
+                "function_call": {"name": "lookup_machine_state", "arguments": "{}"}}),
+            None),
+        # No tool-call attribute at all — only the endpoint's own verdict.
+        "finish_reason_only": ({}, "tool_calls"),
+        "function_call_finish_reason": ({}, "function_call"),
+    }
+
+    @pytest.fixture(params=sorted(SHAPES))
+    def tool_turn(self, request):
+        attrs, finish_reason = self.SHAPES[request.param]
+        return _ToolMsg(content="", **attrs), finish_reason
+
+    def test_reasoning_is_surfaced_but_not_promoted(self, tool_turn, caplog):
+        msg, finish_reason = tool_turn
+        with caplog.at_level(logging.INFO, logger="chatkit"):
+            promoted = apply_reasoning_content(
+                msg, "I should look up the machine state first...", finish_reason,
+                model_name="kit.glm-5.3", max_tokens=3000)
+        assert promoted is None
+        assert msg.content == ""
+        assert msg.additional_kwargs["reasoning_content"].startswith("I should look up")
+        assert "reasoning_promoted" not in msg.additional_kwargs
+        assert not any("promoting" in r.getMessage() for r in caplog.records)
+
+    def test_an_empty_tool_call_list_does_not_suppress_promotion(self):
+        """The regression guard: ``tool_calls=[]`` is what every plain answer has."""
+        msg = _ToolMsg(content="", tool_calls=[], tool_call_chunks=[],
+                       invalid_tool_calls=[])
+        assert apply_reasoning_content(msg, '{"score": 1.0}', "stop") == '{"score": 1.0}'
+        assert msg.content == '{"score": 1.0}'
+        assert msg.additional_kwargs["reasoning_promoted"] is True
+
+    def test_a_tool_call_next_to_real_content_is_still_left_alone(self):
+        msg = _ToolMsg(content="calling the tool now", tool_calls=[_A_TOOL_CALL])
+        assert apply_reasoning_content(msg, "because I need the state", "tool_calls") is None
+        assert msg.content == "calling the tool now"
+        assert msg.additional_kwargs["reasoning_content"] == "because I need the state"
+        assert "reasoning_promoted" not in msg.additional_kwargs
+
+    def test_a_truncated_tool_call_is_diagnosed_as_truncation_not_starvation(self, caplog):
+        """``length`` + a tool call is a cut-off call, not an answer that never began.
+
+        Nothing is promoted either way — a monologue cannot stand in for the
+        call — but the log has to name the failure the caller actually hit.
+        """
+        msg = _ToolMsg(content="", tool_calls=[_A_TOOL_CALL])
+        with caplog.at_level(logging.INFO, logger="chatkit"):
+            promoted = apply_reasoning_content(
+                msg, "x" * 2500, "length", model_name="kit.glm-5.3", max_tokens=3000)
+        assert promoted is None
+        assert msg.content == ""
+        assert "reasoning_promoted" not in msg.additional_kwargs
+        assert len(caplog.records) == 1
+        text = caplog.records[0].getMessage()
+        assert "tool call" in text
+        assert "3000" in text
+        assert "consumed the whole max_tokens budget" not in text  # the other failure
