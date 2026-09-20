@@ -19,17 +19,31 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "openai>=1.53.0",
+    # openai <1.55.3 passes `proxies=` to httpx.Client, which httpx 0.28 removed
+    # ("Client.__init__() got an unexpected keyword argument 'proxies'"). The unit
+    # tests stub `openai.OpenAI`, so they do NOT catch it — `kit_client()` fails only
+    # when a real client is constructed. 1.55.3 is the first release that works
+    # against both httpx 0.27.x and 0.28.x.
+    "openai>=1.55.3",
     "httpx>=0.27.0",
 ]
 
 [project.optional-dependencies]
+# The upper bounds are deliberate: chatkit subclasses ChatOpenAI and overrides
+# PRIVATE API (_generate/_agenerate/_stream/_astream/_should_stream/
+# _get_request_payload/_create_chat_result/_convert_chunk_to_generation_chunk) and
+# imports langchain_core.tracers._streaming._StreamingCallbackHandler. Moving to a
+# 2.x major must be an explicit, tested decision, not a silent resolver upgrade.
 langchain = [
-    "langchain-core>=1.0.0",
-    "langchain-openai>=0.3.35",
+    "langchain-core>=1.0.0,<2",
+    # >=1.0.0, not >=0.3.35: every 0.3.x pins langchain-core<1.0.0, so
+    # `langchain-core>=1.0.0` together with `langchain-openai>=0.3.35` could never
+    # co-install. 1.0.0 is the first release compatible with langchain-core 1.x.
+    "langchain-openai>=1.0.0,<2",
 ]
 test = ["pytest>=8.0"]
 

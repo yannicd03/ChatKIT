@@ -1,0 +1,189 @@
+name: CI
+
+# chatkit subclasses langchain_openai.ChatOpenAI and overrides PRIVATE API
+# (_generate/_agenerate/_stream/_astream/_should_stream/_get_request_payload/
+# _create_chat_result/_convert_chunk_to_generation_chunk) plus
+# langchain_core.tracers._streaming._StreamingCallbackHandler. So we do not test one
+# resolution — we test the floor, the lock, the downstream production pin, and the
+# bleeding edge, because a private-API change upstream is a silent breakage here.
+# The suite is hermetic (no network, no secrets) and runs in under two seconds.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly, so upstream drift in the overridden private API is caught even when
+    # nobody pushes. The `latest` job is the one that matters here.
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# astral-sh/setup-uv publishes moving major tags only up to v7; v8/v9/v10 exist as
+# full-version tags only (there is no `v10` ref), so it is pinned exactly below.
+# actions/checkout does publish a moving `v7`.
+jobs:
+  # The committed uv.lock, across every supported interpreter.
+  locked:
+    name: locked (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      - run: uv sync --frozen --extra langchain --extra test --python ${{ matrix.python-version }}
+      - run: .venv/bin/python -m pytest -q
+
+  # The downstream production stack (ORCA): langchain-core 1.1.0 / langchain-openai
+  # 1.1.0 / openai 2.6.1 on Python 3.12. BaseChatModel._should_stream differs between
+  # langchain-core 1.1.0 and the version in our lock, which is exactly how a retry
+  # defect once hid for weeks. KEEP THESE PINS IN SYNC WITH THE CONSUMER'S uv.lock —
+  # when ORCA bumps langchain, bump here first and make the change deliberate.
+  orca-pinned:
+    name: orca-pinned (py3.12, lc-core 1.1.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          enable-cache: true
+      - run: uv venv --python 3.12 .venv
+      - run: uv pip install --python .venv/bin/python -e ".[langchain,test]"
+      # Second install overrides whatever the ranges resolved to with the exact pins.
+      - run: uv pip install --python .venv/bin/python langchain-core==1.1.0 langchain-openai==1.1.0 openai==2.6.1
+      - name: Assert the pins actually stuck
+        run: |
+          .venv/bin/python - <<'PY'
+          from importlib.metadata import version
+          want = {"langchain-core": "1.1.0", "langchain-openai": "1.1.0", "openai": "2.6.1"}
+          got = {p: version(p) for p in want}
+          assert got == want, f"pins drifted: {got}"
+          print("pinned stack:", got)
+          PY
+      - run: .venv/bin/python -m pytest -q
+
+  # The declared floors, proven rather than asserted: lowest supported Python and the
+  # oldest versions our specifiers allow.
+  lowest-direct:
+    name: lowest-direct (py3.10)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          enable-cache: true
+      - run: uv venv --python 3.10 .venv
+      - run: uv pip install --python .venv/bin/python --resolution lowest-direct -e ".[langchain,test]"
+      - run: uv pip list --python .venv/bin/python
+      - run: .venv/bin/python -m pytest -q
+
+  # Highest Python, unlocked/upgraded resolution: upstream drift in the overridden
+  # private API surfaces here first. Expected to be the first job to go red.
+  latest:
+    name: latest (py3.13, unlocked)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          enable-cache: true
+      - run: uv venv --python 3.13 .venv
+      - run: uv pip install --python .venv/bin/python --upgrade -e ".[langchain,test]"
+      - run: uv pip list --python .venv/bin/python
+      - run: .venv/bin/python -m pytest -q
+
+  # No `langchain` extra at all: `import chatkit` and the raw OpenAI-SDK surface must
+  # work on openai + httpx alone, and the lazy __getattr__ gate must raise a helpful
+  # ImportError instead of a bare ModuleNotFoundError.
+  core-only:
+    name: core-only (no langchain extra)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          enable-cache: true
+      - run: uv venv --python 3.12 .venv
+      - run: uv pip install --python .venv/bin/python -e ".[test]"
+      - name: langchain must not be installed
+        run: |
+          .venv/bin/python - <<'PY'
+          import importlib.util
+          for m in ("langchain_core", "langchain_openai"):
+              assert importlib.util.find_spec(m) is None, f"{m} leaked into the core-only env"
+          print("no langchain in env")
+          PY
+      - name: import chatkit + raw surface
+        env:
+          KIT_API_KEY: ci-dummy  # never used for a request; kit_client() only needs it present
+        run: |
+          .venv/bin/python - <<'PY'
+          import chatkit
+          client = chatkit.kit_client()          # constructs a real openai.OpenAI
+          assert str(client.base_url).startswith(chatkit.KIT_BASE_URL.rstrip("/"))
+          assert callable(chatkit.kit_chat_create)
+          assert chatkit.TransientRetry and chatkit.create_with_retry and chatkit.is_transient_error
+          print("core surface OK:", chatkit.__version__, client.base_url)
+          PY
+      # These five modules are the whole langchain-free suite. The other six
+      # (test_client_config, test_invoke_path, test_normalizer, test_reasoning_wiring,
+      # test_retry_wiring, test_salvage_wiring) hard-import langchain_core/langchain_openai at module
+      # scope, so they cannot be collected here — listed explicitly rather than
+      # papering over it with importorskip in the tests.
+      - run: >
+          .venv/bin/python -m pytest -q
+          tests/test_lazy_langchain_gate.py
+          tests/test_raw.py
+          tests/test_reasoning.py
+          tests/test_retry.py
+          tests/test_tool_call_parsers.py
+
+  # Releases are consumed as git tags, but a broken sdist/wheel still means a broken
+  # `uv pip install` from a tarball — so build it and install what was built.
+  build:
+    name: build + install wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.1.0
+        with:
+          enable-cache: true
+      - run: uv build
+      - name: wheel must contain the chatkit package
+        run: |
+          uv run --no-project --python 3.12 - <<'PY'
+          import glob, zipfile
+          wheel, = glob.glob("dist/*.whl")
+          names = zipfile.ZipFile(wheel).namelist()
+          modules = sorted(n for n in names if n.startswith("chatkit/") and n.endswith(".py"))
+          assert "chatkit/__init__.py" in modules, names
+          assert "chatkit/client.py" in modules, names
+          print(wheel, "->", modules)
+          PY
+      - name: installed wheel imports (from site-packages, not the source tree)
+        env:
+          KIT_API_KEY: ci-dummy
+        run: |
+          uv venv --python 3.12 /tmp/wheelenv
+          uv pip install --python /tmp/wheelenv/bin/python "$(echo dist/*.whl)[langchain]"
+          cd /tmp
+          /tmp/wheelenv/bin/python - <<'PY'
+          import inspect
+          import chatkit
+          assert "site-packages" in inspect.getfile(chatkit), inspect.getfile(chatkit)
+          chatkit.kit_client()
+          assert chatkit.ChatKIT is not None
+          print("installed wheel OK:", chatkit.__version__)
+          PY
