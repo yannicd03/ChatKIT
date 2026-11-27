@@ -5,10 +5,21 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Releases are consumed as **git tags** (`uv add "chatkit @ git+https://github.com/yannicd03/ChatKIT.git@v1.3.0"`),
+Releases are consumed as **git tags** (`uv add "chatkit @ git+https://github.com/yannicd03/ChatKIT.git@v1.3.1"`),
 not from PyPI — see the note at the bottom of the README.
 
-## [1.3.0] — unreleased
+## [1.3.1] — 2026-11-27
+
+### Fixed
+
+- The reachability preflight no longer asks *"are you connected to the KIT
+  VPN?"* when the KIT host does not answer. The KIT endpoint is public and needs
+  no VPN, only the API key (verified 2026-11-27 over IPv4 and IPv6 from outside
+  the KIT network). The error now names the host and the underlying error and,
+  for KIT's own host, says that no VPN is needed. README and comments no longer
+  say the VPN is required. `KIT_VPN_HOST` keeps its name for compatibility.
+
+## [1.3.0] — 2026-09-20
 
 ### Behaviour changes — read before upgrading
 

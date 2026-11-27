@@ -66,7 +66,8 @@ pass `api_key=...`: with neither, `ChatKIT(...)`, `get_kit_model(...)` and
 `kit_client()` raise `KeyError` at construction time, naming the variable.
 `OPENAI_API_KEY`, `OPENAI_API_BASE` and `OPENAI_BASE_URL` are **never read** —
 so a bare `ChatKIT(model=...)` targets KIT, not `api.openai.com`, and an OpenAI
-credential can never be shipped to the KIT host. And be on the KIT VPN.
+credential can never be shipped to the KIT host. No VPN is needed: the KIT
+endpoint is public and access goes by the API key alone.
 
 > **Upgrading from v0.1.0?** v0.1.0 declared `langchain-core`/`langchain-openai`
 > as hard dependencies. Since v1.0.0 they live in the optional
@@ -234,7 +235,7 @@ and `kit.*` ids resolve.
 `ChatKIT` runs `_generate`, `_agenerate`, `_stream`, and `_astream` under the same
 `TransientRetry` stepped-backoff core as the raw SDK surface, via the process-wide
 `SHARED_RETRY` instance by default — KIT's characteristic failure is endpoint-wide
-(VPN drop, vLLM restart), not per-model, so sharing one ramp means a caller that
+(network drop, vLLM restart), not per-model, so sharing one ramp means a caller that
 hits an endpoint already known to be down waits the escalated interval instead of
 restarting the ladder at 2 s. The ramp advances once per outage **wave**, not once
 per caller in it, and `SHARED_RETRY` — the instance concurrent callers actually
@@ -382,12 +383,12 @@ returned `reasoning_content=""` and are byte-identical before and after.
   of the **effective `base_url`** — the host the request will actually go to, so
   an overridden base URL is checked and a healthy mirror is not refused because
   KIT happens to be down. Up to **3 attempts 1 s apart** (one dropped SYN used to
-  end a long run with a "VPN?" message that was simply untrue), and a **success
+  end a long run with a misleading "VPN?" message), and a **success
   is memoised for 60 s per `host:port`**, so building many models costs one
-  connect. Failures are deliberately not cached — a VPN that comes back must be
-  usable at once. The *"are you connected to the KIT VPN?"* wording appears only
-  when the unreachable host is KIT's; any other host reports itself and the
-  underlying error. Note this is a *liveness* check only — it does **not** verify
+  connect. Failures are deliberately not cached — a network that comes back must
+  be usable at once. The error names the unreachable host and the underlying
+  error; for KIT's own host it adds that no VPN is needed (the endpoint is
+  public), so check the network and the KIT service status. Note this is a *liveness* check only — it does **not** verify
   your per-user KIT budget, which is metered separately and can be exhausted
   while the host is perfectly reachable.
 
@@ -413,7 +414,7 @@ from chatkit import (
 # LangChain (requires `chatkit[langchain]`; resolved lazily, raises a clear
 # ImportError naming the extra if langchain isn't installed)
 from chatkit import (
-    get_kit_model,          # factory: ChatKIT with KIT defaults + VPN preflight
+    get_kit_model,          # factory: ChatKIT with KIT defaults + reachability preflight
     ChatKIT,                # the ChatOpenAI subclass itself
     make_chat_kit_class,    # build the ChatKIT class yourself
     normalize_kit_messages, # the outbound strict-template repair (pure function)
@@ -534,7 +535,7 @@ staff and is *not* this project; there is no PyPI release to install. Consume
 releases as git tags:
 
 ```bash
-uv add "chatkit[langchain] @ git+https://github.com/yannicd03/ChatKIT.git@v1.3.0"
+uv add "chatkit[langchain] @ git+https://github.com/yannicd03/ChatKIT.git@v1.3.1"
 ```
 
 Changes per release are listed in [CHANGELOG.md](./CHANGELOG.md).

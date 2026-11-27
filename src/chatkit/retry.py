@@ -512,7 +512,7 @@ def create_with_retry(
     return retry.run(lambda: client.chat.completions.create(**create_kwargs), on_retry=on_retry)
 
 
-# Process-wide default instance. KIT's characteristic failure is endpoint-wide (VPN
+# Process-wide default instance. KIT's characteristic failure is endpoint-wide (network
 # drop, vLLM restart, "Open WebUI: Server Connection Error", per-user budget window),
 # not per-model — so one shared ramp means the second caller to hit a dead endpoint
 # waits the escalated interval instead of restarting the ladder at 2 s. The ramp

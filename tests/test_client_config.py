@@ -189,11 +189,16 @@ class TestPreflight:
         get_kit_model("kit.x", api_key="sk-test", base_url=MIRROR)
         assert calls == [("kit-mirror.invalid", 8443)]
 
-    def test_the_kit_host_message_names_the_vpn(self, monkeypatch):
+    def test_the_kit_host_message_says_no_vpn_is_needed(self, monkeypatch):
+        """The KIT endpoint is public: the old "are you connected to the KIT VPN?"
+        sent readers hunting for a VPN they do not need."""
         _probe_recorder(monkeypatch, fail_first=_PREFLIGHT_ATTEMPTS)
-        with pytest.raises(ConnectionError, match="KIT VPN") as excinfo:
+        with pytest.raises(ConnectionError) as excinfo:
             _vpn_preflight(KIT_BASE_URL, pause=0)
-        assert KIT_VPN_HOST in str(excinfo.value)
+        message = str(excinfo.value)
+        assert KIT_VPN_HOST in message
+        assert "needs no VPN" in message
+        assert "connected to the KIT VPN" not in message
 
     def test_a_custom_host_message_does_not_mention_the_vpn(self, monkeypatch):
         """A mirror being down says nothing about the KIT VPN, and saying so sent

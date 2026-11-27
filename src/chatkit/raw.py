@@ -41,7 +41,7 @@ def kit_client(api_key: Optional[str] = None, base_url: Optional[str] = None, **
         "api_key": kit_api_key(api_key),
         # Structured timeout so a socket hang trips connect/read/write/pool budgets
         # individually rather than blocking on a single bulk value: connect/write/pool
-        # stay short because they are what catches a dead socket (a dropped VPN) fast.
+        # stay short because they are what catches a dead socket (a dropped connection) fast.
         #
         # ``read`` is the odd one out. This surface is non-streaming, so read is a hard
         # ceiling on *total generation time*, not on an idle socket — and a non-streamed

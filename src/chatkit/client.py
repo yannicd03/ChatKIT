@@ -534,13 +534,14 @@ def _get_chat_kit_class():
 # Successful probes only, keyed by ``(host, port)`` -> monotonic expiry. The
 # probe is a blocking connect and a multi-agent app builds many models against
 # the same host, so N constructions used to cost N connects on the hot path.
-# Failures are deliberately NOT cached: a VPN that comes back up must be usable
-# at once, and a cached failure would keep raising for the rest of the TTL.
+# Failures are deliberately NOT cached: a network that comes back up must be
+# usable at once, and a cached failure would keep raising for the rest of the TTL.
 _PREFLIGHT_OK: dict[tuple[str, int], float] = {}
 _PREFLIGHT_TTL_S = 60.0
 # One dropped SYN used to be fatal: the preflight runs at construction time,
 # outside every retry ladder, so a transient blip ended a long run with a
-# "are you connected to the KIT VPN?" message that was simply untrue. A few
+# "are you connected to the KIT VPN?" message that was simply untrue (the KIT
+# endpoint is public and needs no VPN, only the API key). A few
 # quick attempts ride that out while a genuinely unreachable host still fails in
 # seconds — the whole point of a fail-fast check.
 _PREFLIGHT_ATTEMPTS = 3
@@ -591,10 +592,13 @@ def _vpn_preflight(
             continue
         _PREFLIGHT_OK[(host, port)] = time.monotonic() + _PREFLIGHT_TTL_S
         return
-    # The VPN is only the answer when the host is KIT's; for anything else,
-    # naming it and the error that came back is the useful message.
-    detail = (" — are you connected to the KIT VPN?" if host == KIT_VPN_HOST
-              else f": {last_error}")
+    # Name the host and the error that came back. For KIT's own host, add that
+    # no VPN is needed (the endpoint is public, access goes by the API key), so
+    # nobody goes hunting for one.
+    detail = f": {last_error}"
+    if host == KIT_VPN_HOST:
+        detail += " (the KIT endpoint needs no VPN: check the network and the KIT service status)"
+
     raise ConnectionError(
         f"Cannot reach {host}:{port} after {attempts} attempt(s){detail}"
     ) from last_error

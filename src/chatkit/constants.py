@@ -15,8 +15,9 @@ from typing import Optional
 #: Default base URL for the KIT ki-toolbox OpenAI-compatible endpoint.
 #: Overridable via env so the same code serves a mirror/self-hosted KIT gateway.
 KIT_BASE_URL = os.environ.get("KIT_BASE_URL", "https://ki-toolbox.scc.kit.edu/api/v1")
-#: Host used for the fail-fast VPN reachability preflight (LangChain path only;
-#: see :func:`chatkit.client._vpn_preflight`).
+#: Host used for the fail-fast reachability preflight (LangChain path only;
+#: see :func:`chatkit.client._vpn_preflight`). The name is historical: the KIT
+#: endpoint is public and needs no VPN, only the API key.
 KIT_VPN_HOST = "ki-toolbox.scc.kit.edu"
 #: Environment variable read for the API key when one isn't passed explicitly.
 KIT_API_KEY_ENV = "KIT_API_KEY"
