@@ -22,6 +22,7 @@ from openai import OpenAI
 
 from .constants import DEFAULT_KIT_MODEL, KIT_BASE_URL, kit_api_key
 from .retry import TransientRetry, create_with_retry
+from .usage import record_openai_usage
 
 __all__ = ["kit_client", "kit_chat_create"]
 
@@ -71,4 +72,13 @@ def kit_chat_create(
     """
     client = client or kit_client()
     create_kwargs.setdefault("model", DEFAULT_KIT_MODEL)
-    return create_with_retry(client, retry=retry, on_retry=on_retry, **create_kwargs)
+    response = create_with_retry(client, retry=retry, on_retry=on_retry, **create_kwargs)
+    # Token accounting (:mod:`chatkit.usage`). A streamed response has no usage
+    # block on the object itself and is skipped; pass
+    # ``stream_options={"include_usage": True}`` and read the last chunk if needed.
+    if not create_kwargs.get("stream"):
+        try:
+            record_openai_usage(create_kwargs.get("model", ""), response)
+        except Exception:  # pragma: no cover - accounting must never break a call
+            pass
+    return response

@@ -392,6 +392,41 @@ returned `reasoning_content=""` and are byte-identical before and after.
   your per-user KIT budget, which is metered separately and can be exhausted
   while the host is perfectly reachable.
 
+#### 6. Token usage and prompt-cache accounting
+
+KIT meters every key against token quotas as well as the 2,000-requests/day cap:
+600k tokens per minute, 6M per hour and **400M per calendar month** (first hit
+2026-11-27). The quota counts *"fresh tokens + 10% of cached tokens"*, so a
+prompt-cache hit costs a tenth of a fresh prompt token. KIT has no usage endpoint
+and sends no rate-limit headers, so the `usage` block of each response is the only
+place a caller can see what a call cost.
+
+- **`stream_usage=True` by default.** `ChatOpenAI` enables streamed usage only for
+  api.openai.com; with a custom `base_url` it stays off, so every streamed KIT call
+  (ChatKIT's default) used to come back with **no** `usage_metadata`. ChatKIT now
+  sends `stream_options={"include_usage": true}`. Pass `stream_usage=False` to opt out.
+- **Every completed call is recorded** in `chatkit.USAGE`, per model and
+  process-wide, on both surfaces (`ChatKIT` and `kit_chat_create`): input,
+  output and cached input tokens (`prompt_tokens_details.cached_tokens`, which
+  langchain-openai maps to `usage_metadata["input_token_details"]["cache_read"]`).
+  A call that did not report a cache figure is counted separately, so "the endpoint
+  does not report cache hits" is not shown as "0 % hit rate".
+- **`usage_summary()`** returns per-model totals plus `"_total"`, including
+  `cache_hit_ratio` and `quota_tokens` (fresh input + 0.1 × cached input + output;
+  whether KIT counts output tokens is undocumented, so this is an upper bound).
+  `reset_usage()` clears it, e.g. between benchmark cells.
+- **`CHATKIT_USAGE_LOG=/path/usage.jsonl`** appends one JSON line per call, with
+  no code change in the consuming project. Append-only, safe across processes.
+
+Only completed calls are counted. Failed attempts and streams that break before the
+final usage chunk report nothing, so treat the totals as a lower bound on what the
+key spent.
+
+Prompt *layout* (static instructions and tool schemas first, per-call content last,
+nothing per-call in the prefix) is decided by each application and cannot be fixed
+here. Note that prefix caching is separate from KIT's response cache, which replays
+an identical request body unless `seed` varies.
+
 ## API
 
 ```python
@@ -427,6 +462,15 @@ from chatkit import (
     default_reasoning_effort,  # the reasoning_effort chatkit would apply, or None
     extract_reasoning_content, # read reasoning_content off a message / delta
     REASONING_MODEL_MARKERS, DEFAULT_REASONING_EFFORT,
+)
+
+# Token accounting (core — pure stdlib; both surfaces record into it)
+from chatkit import (
+    USAGE,                  # process-wide UsageTracker
+    usage_summary,          # per-model totals + "_total" as plain dicts
+    reset_usage,            # clear the totals
+    ModelUsage, UsageTracker,
+    USAGE_LOG_ENV,          # "CHATKIT_USAGE_LOG": optional JSONL log path
 )
 ```
 

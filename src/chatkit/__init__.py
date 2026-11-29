@@ -9,6 +9,9 @@ Core surface (always installed — depends only on ``openai`` + ``httpx``):
     (sync ``run`` + async ``arun``), plus the process-wide ``SHARED_RETRY``.
   * :mod:`chatkit.raw` — ``kit_client()`` / ``kit_chat_create()``, the raw
     ``openai.OpenAI`` path used by non-LangChain consumers.
+  * :mod:`chatkit.usage` — process-wide token accounting per model (input,
+    output, prompt-cache hits, quota-weighted cost), optional JSONL log via
+    ``CHATKIT_USAGE_LOG``. Both surfaces record every completed call into it.
   * :mod:`chatkit.reasoning` — which KIT models carry a separate
     ``reasoning_content`` channel, the ``reasoning_effort`` default that stops it
     from eating ``max_tokens``, and the response repair the LangChain surface
@@ -38,6 +41,14 @@ from .reasoning import (
     default_reasoning_effort,
     extract_reasoning_content,
     is_reasoning_model,
+)
+from .usage import (
+    USAGE,
+    USAGE_LOG_ENV,
+    ModelUsage,
+    UsageTracker,
+    reset_usage,
+    usage_summary,
 )
 from .retry import (
     DEFAULT_BACKOFF_STEPS,
@@ -92,6 +103,12 @@ __all__ = [
     "is_reasoning_model",
     "default_reasoning_effort",
     "extract_reasoning_content",
+    "USAGE",
+    "USAGE_LOG_ENV",
+    "ModelUsage",
+    "UsageTracker",
+    "usage_summary",
+    "reset_usage",
     # --- langchain (lazy) — require `chatkit[langchain]` -----------------------
     "get_kit_model",
     "make_chat_kit_class",

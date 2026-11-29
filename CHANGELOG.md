@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are consumed as **git tags** (`uv add "chatkit @ git+https://github.com/yannicd03/ChatKIT.git@v1.3.1"`),
 not from PyPI — see the note at the bottom of the README.
 
+## [Unreleased]
+
+### Added
+
+- **Token usage and prompt-cache accounting** (`chatkit.usage`). Every completed
+  call on both surfaces is recorded per model: input, output and cached input
+  tokens, plus a quota-weighted cost (`fresh + 0.1 × cached + output`, KIT counts
+  prompt-cache hits at 10%). `usage_summary()` / `reset_usage()`, and an opt-in
+  JSONL log via `CHATKIT_USAGE_LOG`. Motivation: KIT's monthly 400M-token quota
+  ran out on 2026-11-27, and no consumer could see what its calls cost.
+
+### Changed
+
+- **`ChatKIT` now requests streamed usage (`stream_usage=True`) by default.**
+  `ChatOpenAI` enables it only for api.openai.com, so streamed calls against KIT
+  (ChatKIT's default mode) returned no `usage_metadata` at all. Requests now carry
+  `stream_options={"include_usage": true}`. Pass `stream_usage=False` to opt out.
+  Not yet verified against the live endpoint (the key's monthly quota is exhausted
+  until 2026-12-01); tag a release only after a live check.
+
 ## [1.3.1] — 2026-11-27
 
 ### Fixed

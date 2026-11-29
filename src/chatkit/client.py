@@ -67,6 +67,7 @@ from .reasoning import (
 )
 from .retry import SHARED_RETRY
 from .tool_call_parsers import salvage_tool_calls
+from .usage import record_usage
 
 logger = logging.getLogger("chatkit")
 
@@ -202,6 +203,14 @@ def make_chat_kit_class():
             base_url = values.pop("base_url", None)
             openai_api_base = values.pop("openai_api_base", None)
             values["base_url"] = base_url or openai_api_base or KIT_BASE_URL
+            # Ask for token usage on streamed calls. ``ChatOpenAI`` turns
+            # ``stream_usage`` on by itself only for api.openai.com; with any
+            # custom ``base_url`` it stays off, so every streamed KIT call — the
+            # default here — came back with no usage at all. KIT meters tokens
+            # (per minute, hour and month) and counts prompt-cache hits at 10%,
+            # so usage is the only way to see what a call cost. vLLM/LiteLLM
+            # honour ``stream_options.include_usage``. An explicit value wins.
+            values.setdefault("stream_usage", True)
             return values
 
         # --- Transient-error retry -------------------------------------------
@@ -214,6 +223,14 @@ def make_chat_kit_class():
             if self._retry is False:
                 return None
             return self._retry or SHARED_RETRY
+
+        def _record_usage(self, msg) -> None:
+            # Accounting must never break a model call.
+            try:
+                record_usage(getattr(self, "model_name", "") or "",
+                             getattr(msg, "usage_metadata", None))
+            except Exception:  # pragma: no cover - defensive
+                logger.debug("[ChatKIT] usage accounting failed", exc_info=True)
 
         def _on_retry(self, exc, attempt, wait):
             logger.warning(
@@ -334,6 +351,8 @@ def make_chat_kit_class():
             for chunk in iterator:
                 acc = chunk if acc is None else acc + chunk
                 yield chunk
+            if acc is not None:
+                self._record_usage(getattr(acc, "message", None))
             reasoning_tail = self._reasoning_tail_chunk(acc)
             if reasoning_tail is not None:
                 # Merge rather than mutate: the salvage pass below must see the
@@ -372,6 +391,8 @@ def make_chat_kit_class():
             async for chunk in iterator:
                 acc = chunk if acc is None else acc + chunk
                 yield chunk
+            if acc is not None:
+                self._record_usage(getattr(acc, "message", None))
             reasoning_tail = self._reasoning_tail_chunk(acc)
             if reasoning_tail is not None:
                 acc = acc + reasoning_tail  # see the sync twin: merge, never mutate
@@ -402,6 +423,10 @@ def make_chat_kit_class():
             # builds the generations by walking the choices in order. A length
             # mismatch is tolerated rather than trusted: a generation with no
             # matching choice is left exactly as langchain-openai produced it.
+            # One response = one call: every generation carries the same
+            # response-level usage, so record it once.
+            if result.generations:
+                self._record_usage(getattr(result.generations[0], "message", None))
             by_choice = _reasoning_by_choice(response)
             for index, gen in enumerate(result.generations):
                 msg = getattr(gen, "message", None)
