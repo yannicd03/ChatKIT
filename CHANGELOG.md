@@ -5,10 +5,33 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-Releases are consumed as **git tags** (`uv add "chatkit @ git+https://github.com/yannicd03/ChatKIT.git@v1.3.1"`),
+Releases are consumed as **git tags** (`uv add "chatkit @ git+https://github.com/yannicd03/ChatKIT.git@v1.4.0"`),
 not from PyPI — see the note at the bottom of the README.
 
-## [Unreleased]
+## [1.4.0] — 2026-12-04
+
+### Behaviour changes — read before upgrading
+
+- **KIT quota 429s are handled by their window** (`chatkit.quota`, used by
+  `TransientRetry`, so both surfaces). Until now every quota 429 was a plain
+  transient on the 2 s … 300 s ladder: too slow for a per-minute limit, and
+  pointless for a daily or monthly quota, where every retry is one more refused
+  request that KIT counts ("2,003 / 2,000") and a benchmark question spent ~90 min
+  retrying before it recorded an error answer. Now:
+  - a reset within `max_quota_wait` (default 900 s; env `CHATKIT_MAX_QUOTA_WAIT`,
+    or `TransientRetry(max_quota_wait=...)`) is **waited out exactly** (reset + 1 s).
+    This covers the per-minute request limit (60 req/min, first seen 2026-12-03)
+    and the per-minute token quota (600k). Quota waits neither climb the shared
+    backoff ladder nor spend `max_attempts`; `max_quota_waits` (20) bounds them.
+  - a longer reset — the **daily** request quota and the **monthly** 400M-token
+    quota — **fails fast**: the original error is re-raised with a note, and a
+    `[ChatKIT] KIT quota exhausted: window=… resets_at=…` warning is logged once
+    per window. A process-wide circuit breaker then raises `KitQuotaBlocked`
+    (message keeps "429 … quota exceeded") without contacting KIT until the reset;
+    `clear_quota_block()` lifts it.
+  - Unattended batch runners that would rather sleep through a daily reset can set
+    `CHATKIT_MAX_QUOTA_WAIT=90000`. `TransientRetry(quota_aware=False)` restores
+    the old treatment.
 
 ### Added
 
@@ -25,8 +48,10 @@ not from PyPI — see the note at the bottom of the README.
   `ChatOpenAI` enables it only for api.openai.com, so streamed calls against KIT
   (ChatKIT's default mode) returned no `usage_metadata` at all. Requests now carry
   `stream_options={"include_usage": true}`. Pass `stream_usage=False` to opt out.
-  Not yet verified against the live endpoint (the key's monthly quota is exhausted
-  until 2026-12-01); tag a release only after a live check.
+  Verified live on 2026-12-04: KIT accepts `stream_options` and reports
+  `prompt_tokens_details.cached_tokens`. Cache hits depend on which backend
+  serves the request: of three identical-prefix calls, one read 3,840 of 4,024
+  prompt tokens from cache and two read none.
 
 ## [1.3.1] — 2026-11-27
 

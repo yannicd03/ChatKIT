@@ -422,6 +422,34 @@ Only completed calls are counted. Failed attempts and streams that break before 
 final usage chunk report nothing, so treat the totals as a lower bound on what the
 key spent.
 
+Verified live on 2026-12-04: KIT reports `cached_tokens`, but a hit depends on
+which backend of KIT's pool serves the request (one of three identical-prefix calls
+hit the cache), so measure the hit rate rather than assuming it.
+
+#### 7. Quota 429s by window
+
+KIT reports each quota as a 429 that names the window and the time to reset.
+`TransientRetry` (both surfaces) reads it (`chatkit.quota.parse_kit_quota`):
+
+| Window | Example text | Default handling |
+|---|---|---|
+| minute, requests | `Requests-per-minute limit exceeded (60 req/min) … (in 4s)` | wait 5 s, retry |
+| minute, tokens | `Per-minute token quota exceeded: 608,386 / 600,000 …` | wait to the next minute, retry |
+| hour, tokens | (6M/h; text unverified) | wait if the reset is ≤ 900 s, else fail fast |
+| day, requests | `Daily request quota exceeded: 2,001 / 2,000 … (in 34317s)` | fail fast |
+| month, tokens | `Monthly token quota exceeded: 400,045,262 / 400,000,000 …` | fail fast |
+
+- Resets within `max_quota_wait` (default **900 s**, env `CHATKIT_MAX_QUOTA_WAIT`)
+  are waited out exactly; they do not climb the backoff ladder or spend
+  `max_attempts` (at most `max_quota_waits=20` per call).
+- Longer ones re-raise the original error at once, log
+  `[ChatKIT] KIT quota exhausted: window=… resets_at=…` once (a stable marker for
+  log watchers), and arm a process-wide circuit breaker: until the reset, calls raise
+  `KitQuotaBlocked` without contacting KIT. `clear_quota_block()` lifts it.
+- A batch runner that should sleep through the daily reset sets
+  `CHATKIT_MAX_QUOTA_WAIT=90000`; `TransientRetry(quota_aware=False)` turns the
+  whole feature off.
+
 Prompt *layout* (static instructions and tool schemas first, per-call content last,
 nothing per-call in the prefix) is decided by each application and cannot be fixed
 here. Note that prefix caching is separate from KIT's response cache, which replays
@@ -471,6 +499,15 @@ from chatkit import (
     reset_usage,            # clear the totals
     ModelUsage, UsageTracker,
     USAGE_LOG_ENV,          # "CHATKIT_USAGE_LOG": optional JSONL log path
+)
+
+# KIT quota windows (core — pure stdlib)
+from chatkit import (
+    parse_kit_quota,        # text -> KitQuota(window, unit, reset_in, resets_at) or None
+    quota_from_exception,   # the same over an exception and its cause chain
+    KitQuota, KitQuotaBlocked,
+    quota_block, clear_quota_block,   # the circuit breaker
+    DEFAULT_MAX_QUOTA_WAIT, MAX_QUOTA_WAIT_ENV,
 )
 ```
 
@@ -579,7 +616,7 @@ staff and is *not* this project; there is no PyPI release to install. Consume
 releases as git tags:
 
 ```bash
-uv add "chatkit[langchain] @ git+https://github.com/yannicd03/ChatKIT.git@v1.3.1"
+uv add "chatkit[langchain] @ git+https://github.com/yannicd03/ChatKIT.git@v1.4.0"
 ```
 
 Changes per release are listed in [CHANGELOG.md](./CHANGELOG.md).

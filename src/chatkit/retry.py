@@ -39,6 +39,14 @@ import re
 import time
 from typing import Awaitable, Callable, Optional, Sequence, TypeVar
 
+from .quota import (
+    RESET_MARGIN,
+    check_quota_block,
+    max_quota_wait as _env_max_quota_wait,
+    note_exhausted,
+    quota_from_exception,
+)
+
 T = TypeVar("T")
 
 # Phrases marking a gateway/upstream CONNECTION failure. KIT fronts its models with
@@ -119,6 +127,8 @@ _TIMEOUT_EXC_NAMES = frozenset({
 _TIMEOUT_STATUSES = frozenset({408, 504})
 _TIMEOUT_MARKERS: tuple[str, ...] = ("timed out", "timeout")
 
+_NOT_DECIDED = object()  # _decide_quota: "not a quota case I settle, carry on"
+
 _MAX_CHAIN = 10  # exception-chain links inspected; guards pathological wrapping
 
 DEFAULT_BACKOFF_STEPS: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0)
@@ -128,6 +138,10 @@ DEFAULT_MAX_ATTEMPTS = 10
 # out: 30/30 questions timed out and three full retry rounds produced zero data in
 # ~11 h. At timeout=600 s, ten timeout attempts is ~115 min for one call; three is 30.
 DEFAULT_MAX_TIMEOUT_ATTEMPTS = 3
+# KIT quota 429s whose reset is close are waited out exactly (see chatkit.quota);
+# this caps how many such waits one call may take, so a key pinned at its
+# per-minute limit cannot keep a call alive forever.
+DEFAULT_MAX_QUOTA_WAITS = 20
 # Jitter fraction for the process-wide SHARED_RETRY: waits are scaled by
 # U[0.75, 1.25] so concurrent callers that failed in the same wave do not wake in
 # lockstep and re-herd onto the recovering endpoint.
@@ -306,11 +320,12 @@ class _CallState:
     turns on.
     """
 
-    __slots__ = ("attempts", "timeouts", "started")
+    __slots__ = ("attempts", "timeouts", "quota_waits", "started")
 
     def __init__(self, started: Optional[float]):
         self.attempts = 0
         self.timeouts = 0
+        self.quota_waits = 0
         self.started = started  # monotonic stamp, only taken when max_elapsed is set
 
 
@@ -344,6 +359,14 @@ class TransientRetry:
         max_elapsed: optional wall-clock budget for the whole call, in seconds. When
             the NEXT sleep would push past it, the last error is re-raised instead.
         monotonic: injected clock for ``max_elapsed`` (``time.monotonic``).
+        quota_aware: handle KIT quota 429s by their window (:mod:`chatkit.quota`):
+            wait out a reset within ``max_quota_wait`` exactly, fail fast on longer
+            ones (daily/monthly), and refuse to call while a known long-window
+            exhaustion is in force. ``False`` treats them as plain transients.
+        max_quota_wait: longest quota reset, in seconds, waited out inside one call.
+            ``None`` reads ``CHATKIT_MAX_QUOTA_WAIT`` at call time (default 900 s).
+        max_quota_waits: quota waits allowed per call, NOT counted in
+            ``max_attempts`` (a per-minute wait is not a failure of the endpoint).
     """
 
     def __init__(
@@ -359,7 +382,13 @@ class TransientRetry:
         is_timeout: Callable[[BaseException], bool] = is_timeout_error,
         max_elapsed: Optional[float] = None,
         monotonic: Optional[Callable[[], float]] = None,
+        quota_aware: bool = True,
+        max_quota_wait: Optional[float] = None,
+        max_quota_waits: int = DEFAULT_MAX_QUOTA_WAITS,
     ):
+        self.quota_aware = quota_aware
+        self.max_quota_wait = max_quota_wait
+        self.max_quota_waits = max_quota_waits
         self.steps = tuple(steps)
         self.max_attempts = max_attempts
         self.max_timeout_attempts = max_timeout_attempts
@@ -411,6 +440,12 @@ class TransientRetry:
            actually back off also keeps a give-up from stealing a rung, which is what
            makes consecutive single-caller calls walk 2, 5, 10, … exactly as before.
         """
+        if self.quota_aware:
+            quota = quota_from_exception(exc)
+            if quota is not None:
+                verdict = self._decide_quota(exc, quota, state)
+                if verdict is not _NOT_DECIDED:
+                    return verdict
         state.attempts += 1
         if not self._is_transient(exc):
             return None
@@ -447,6 +482,39 @@ class TransientRetry:
         self.level = max(self.level, start_level + 1)
         return wait
 
+    def _decide_quota(self, exc: BaseException, quota, state: _CallState):
+        """Quota branch of :meth:`_decide`: a wait, ``None`` (give up) or _NOT_DECIDED.
+
+        A quota wait is the exact time to reset, never climbs the shared ladder
+        (the endpoint is healthy, the key is metered) and does not spend
+        ``max_attempts``. Anything not waited out is final for this call.
+        """
+        limit = self.max_quota_wait
+        if limit is None:
+            limit = _env_max_quota_wait()
+        if quota.reset_in is None and not quota.is_long:
+            return _NOT_DECIDED  # unknown window, no reset time: ordinary transient
+        if quota.reset_in is not None and quota.reset_in <= limit:
+            if state.quota_waits >= self.max_quota_waits:
+                _note(exc, f"chatkit.TransientRetry gave up: {state.quota_waits} KIT "
+                           f"quota wait(s) of max_quota_waits={self.max_quota_waits}.")
+                return None
+            wait = quota.reset_in + RESET_MARGIN
+            if state.started is not None and self.max_elapsed is not None:
+                elapsed = (self._monotonic or time.monotonic)() - state.started
+                if elapsed + wait > self.max_elapsed:
+                    _note(exc, f"chatkit.TransientRetry gave up: waiting {wait:.0f}s for "
+                               f"the KIT {quota.window} quota would exceed "
+                               f"max_elapsed={self.max_elapsed}s.")
+                    return None
+            state.quota_waits += 1
+            return wait
+        note_exhausted(quota)
+        _note(exc, f"chatkit: KIT {quota.window} {quota.unit} quota exhausted, resets "
+                   f"{quota.resets_at or '?'} (in {quota.reset_in if quota.reset_in is not None else '?'}s); "
+                   f"not retried (max_quota_wait={limit:.0f}s, env CHATKIT_MAX_QUOTA_WAIT).")
+        return None
+
     def run(
         self,
         fn: Callable[[], T],
@@ -458,6 +526,8 @@ class TransientRetry:
         while True:
             start_level = self.level  # the wave this attempt belongs to
             try:
+                if self.quota_aware:
+                    check_quota_block()
                 out = fn()
                 self.level = 0  # endpoint alive: reset the ramp
                 return out
@@ -485,6 +555,8 @@ class TransientRetry:
         while True:
             start_level = self.level  # the wave this attempt belongs to
             try:
+                if self.quota_aware:
+                    check_quota_block()
                 out = await fn()
                 self.level = 0  # endpoint alive: reset the ramp
                 return out

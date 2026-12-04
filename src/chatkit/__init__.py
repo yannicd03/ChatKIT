@@ -9,6 +9,9 @@ Core surface (always installed — depends only on ``openai`` + ``httpx``):
     (sync ``run`` + async ``arun``), plus the process-wide ``SHARED_RETRY``.
   * :mod:`chatkit.raw` — ``kit_client()`` / ``kit_chat_create()``, the raw
     ``openai.OpenAI`` path used by non-LangChain consumers.
+  * :mod:`chatkit.quota` — KIT quota 429s by window (minute/hour/day/month):
+    short resets waited out exactly, daily/monthly ones fail fast with a
+    process-wide circuit breaker; ``CHATKIT_MAX_QUOTA_WAIT`` sets the cut-off.
   * :mod:`chatkit.usage` — process-wide token accounting per model (input,
     output, prompt-cache hits, quota-weighted cost), optional JSONL log via
     ``CHATKIT_USAGE_LOG``. Both surfaces record every completed call into it.
@@ -42,6 +45,16 @@ from .reasoning import (
     extract_reasoning_content,
     is_reasoning_model,
 )
+from .quota import (
+    DEFAULT_MAX_QUOTA_WAIT,
+    MAX_QUOTA_WAIT_ENV,
+    KitQuota,
+    KitQuotaBlocked,
+    clear_quota_block,
+    parse_kit_quota,
+    quota_block,
+    quota_from_exception,
+)
 from .usage import (
     USAGE,
     USAGE_LOG_ENV,
@@ -64,7 +77,7 @@ from .retry import (
     is_transient_message,
 )
 
-__version__ = "1.3.1"
+__version__ = "1.4.0"
 
 # Names that require the `chatkit[langchain]` extra. Resolved lazily via
 # __getattr__ below so `import chatkit` never pulls in langchain-core/-openai.
@@ -103,6 +116,14 @@ __all__ = [
     "is_reasoning_model",
     "default_reasoning_effort",
     "extract_reasoning_content",
+    "KitQuota",
+    "KitQuotaBlocked",
+    "parse_kit_quota",
+    "quota_from_exception",
+    "quota_block",
+    "clear_quota_block",
+    "DEFAULT_MAX_QUOTA_WAIT",
+    "MAX_QUOTA_WAIT_ENV",
     "USAGE",
     "USAGE_LOG_ENV",
     "ModelUsage",
