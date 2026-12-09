@@ -48,7 +48,7 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 __all__ = [
@@ -73,6 +73,9 @@ RESET_MARGIN = 1.0
 
 _LONG_WINDOWS = frozenset({"day", "month"})
 
+#: Wall clock used for reset deadlines (a module attribute so tests can fake it).
+_wall = time.time
+
 _IN_SECONDS_RE = re.compile(r"\(in\s+(\d+(?:\.\d+)?)\s*s\)", re.I)
 _RESETS_AT_RE = re.compile(
     r"(?:resets at|try again at)\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)\s*UTC", re.I)
@@ -88,10 +91,19 @@ class KitQuota:
     reset_in: Optional[float]   # seconds until reset, from "(in Ns)" or the timestamp
     resets_at: Optional[str]    # "YYYY-MM-DD HH:MM UTC" as KIT printed it
     message: str
+    #: Wall-clock time (``time.time()`` scale) of the reset, fixed when the 429 was
+    #: parsed. ``reset_in`` is relative to that moment and goes stale; this does not.
+    reset_epoch: Optional[float] = None
 
     @property
     def is_long(self) -> bool:
         return self.window in _LONG_WINDOWS
+
+    def remaining(self, now: Optional[float] = None) -> Optional[float]:
+        """Seconds from ``now`` (default: the wall clock) until the reset."""
+        if self.reset_epoch is None:
+            return self.reset_in
+        return max(self.reset_epoch - (_wall() if now is None else now), 0.0)
 
 
 class KitQuotaBlocked(RuntimeError):
@@ -128,6 +140,8 @@ def parse_kit_quota(text: object, now: Optional[float] = None) -> Optional[KitQu
     m = s.lower()
     if not (("quota" in m or "limit" in m) and "exceeded" in m):
         return None
+    if now is None:
+        now = _wall()
     window, unit = _window(m)
     reset_in: Optional[float] = None
     found = _IN_SECONDS_RE.search(s)
@@ -139,21 +153,29 @@ def parse_kit_quota(text: object, now: Optional[float] = None) -> Optional[KitQu
         fmt = "%Y-%m-%d %H:%M:%S" if at.group(1).count(":") == 2 else "%Y-%m-%d %H:%M"
         try:
             ts = dt.datetime.strptime(at.group(1), fmt).replace(tzinfo=dt.timezone.utc).timestamp()
-            reset_in = max(ts - (time.time() if now is None else now), 0.0)
+            reset_in = max(ts - now, 0.0)
         except ValueError:
             pass
     if reset_in is None and window == "minute":
-        reset_in = 60.0 - ((time.time() if now is None else now) % 60.0)
-    return KitQuota(window, unit, reset_in, resets_at, s.strip()[:500])
+        reset_in = 60.0 - (now % 60.0)
+    reset_epoch = now + reset_in if reset_in is not None else None
+    return KitQuota(window, unit, reset_in, resets_at, s.strip()[:500], reset_epoch)
 
 
 def quota_from_exception(exc: BaseException) -> Optional[KitQuota]:
-    """The KIT quota behind ``exc`` (or anything in its cause/context chain)."""
+    """The KIT quota behind ``exc`` (or anything in its cause/context chain).
+
+    For :class:`KitQuotaBlocked` the stored quota is returned with ``reset_in``
+    recomputed from its fixed ``reset_epoch``: the blocked call's text still
+    carries KIT's original "(in Ns)", and treating that as fresh re-armed the
+    breaker for another full N seconds on every blocked call (1.4.0 bug: an
+    ORCA API calling every 5 min stayed blocked for days after the daily reset).
+    """
     seen = 0
     cur: Optional[BaseException] = exc
     while cur is not None and seen < 10:
         if isinstance(cur, KitQuotaBlocked):
-            return cur.quota
+            return replace(cur.quota, reset_in=cur.quota.remaining())
         q = parse_kit_quota(cur)
         if q is not None:
             return q
@@ -175,7 +197,7 @@ def max_quota_wait() -> float:
 
 # --- process-wide circuit breaker for long-window exhaustion ------------------
 _lock = threading.Lock()
-_blocked: Optional[tuple[float, KitQuota]] = None  # (monotonic deadline, quota)
+_blocked: Optional[tuple[float, KitQuota]] = None  # (wall-clock deadline, quota)
 _announced: set[tuple[str, Optional[str]]] = set()
 
 
@@ -185,7 +207,11 @@ def note_exhausted(quota: KitQuota) -> None:
     key = (quota.window, quota.resets_at)
     with _lock:
         if quota.is_long and quota.reset_in:
-            _blocked = (time.monotonic() + quota.reset_in, quota)
+            # The deadline is the reset's fixed wall-clock time, never "now + reset_in":
+            # noting the same quota again (e.g. from a blocked call) cannot extend it.
+            deadline = quota.reset_epoch if quota.reset_epoch is not None else _wall() + quota.reset_in
+            if _blocked is None or _blocked[0] != deadline:
+                _blocked = (deadline, quota)
         first = key not in _announced
         _announced.add(key)
     if first:
@@ -203,7 +229,7 @@ def quota_block() -> Optional[KitQuota]:
         if _blocked is None:
             return None
         deadline, quota = _blocked
-        if time.monotonic() >= deadline:
+        if _wall() >= deadline:
             _blocked = None
             return None
         return quota

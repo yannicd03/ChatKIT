@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Releases are consumed as **git tags** (`uv add "chatkit @ git+https://github.com/yannicd03/ChatKIT.git@v1.4.0"`),
 not from PyPI — see the note at the bottom of the README.
 
+## [1.4.1] — 2026-12-09
+
+### Fixed
+
+- **The quota circuit breaker re-armed itself on every blocked call.** A call the
+  breaker refused (`KitQuotaBlocked`) went through the retry decision as a fresh
+  quota 429, with the stale "(in Ns)" from KIT's original message, so the breaker
+  was set again for another full N seconds. Any process that keeps calling (ORCA's
+  API checks something every 5 min) stayed blocked indefinitely after the daily
+  reset — on 2026-12-06 it stalled an unattended run for three days until the API
+  was restarted. The deadline is now the reset's fixed wall-clock time
+  (`KitQuota.reset_epoch`, set when the 429 is parsed); noting the same quota again
+  cannot move it, `quota_from_exception` reports a blocked quota's *remaining*
+  time, and a blocked call within `max_quota_wait` of the reset waits it out
+  instead of failing. New `KitQuota.remaining()`.
+
 ## [1.4.0] — 2026-12-04
 
 ### Behaviour changes — read before upgrading

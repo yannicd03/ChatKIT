@@ -224,3 +224,82 @@ def test_async_per_minute_wait_and_daily_fail_fast():
     assert waits == [5.0] and calls["n"] == 2
     with pytest.raises(q.KitQuotaBlocked):
         asyncio.run(r.arun(afn))
+
+
+# --------------------------------------------------------------------------
+# Circuit-breaker deadline (1.4.1): fixed at the reset, never re-armed by the
+# calls it blocks. 1.4.0 re-noted the blocked call's stale "(in Ns)" as fresh,
+# so every blocked call pushed the deadline N seconds further.
+# --------------------------------------------------------------------------
+
+class _Clock:
+    def __init__(self, t: float):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    c = _Clock(1_796_000_000.0)
+    monkeypatch.setattr(q, "_wall", c)
+    return c
+
+
+def _exhaust_daily(r):
+    calls, fn = _failing(DAILY)  # "(in 34317s)"
+    with pytest.raises(RateLimitError):
+        r.run(fn)
+    return calls, fn
+
+
+def test_blocked_calls_do_not_extend_the_breaker(clock):
+    _, r = _retry()
+    calls, fn = _exhaust_daily(r)
+    deadline = q._blocked[0]
+    assert deadline == q.quota_block().reset_epoch
+    t0 = clock.t
+    for dt in (1_000, 20_000, 34_000):  # blocked calls well inside the window
+        clock.t = t0 + dt
+        with pytest.raises(q.KitQuotaBlocked):
+            r.run(fn)
+        assert q._blocked[0] == deadline
+    assert calls["n"] == 1
+
+
+def test_breaker_lifts_at_the_original_reset_despite_blocked_calls(clock):
+    _, r = _retry()
+    calls, fn = _exhaust_daily(r)
+    t0 = clock.t
+    for dt in range(300, 34_200, 300):  # a caller every 5 min, like ORCA's API
+        clock.t = t0 + dt
+        with pytest.raises(q.KitQuotaBlocked):
+            r.run(fn)
+    clock.t = t0 + 34_318
+    assert q.quota_block() is None
+    assert r.run(fn) == "ok" and calls["n"] == 2
+
+
+def test_blocked_call_close_to_the_reset_waits_out_the_remaining_time(clock):
+    waits, r = _retry()
+    calls, fn = _exhaust_daily(r)
+    t0 = clock.t
+    clock.t = t0 + 34_317 - 100  # 100 s left, below max_quota_wait (900 s)
+
+    def sleep(w):
+        waits.append(w)
+        clock.t += w
+
+    r._sleep = sleep
+    assert r.run(fn) == "ok"
+    assert waits == [pytest.approx(101.0)] and calls["n"] == 2
+
+
+def test_blocked_quota_reports_the_remaining_time(clock):
+    _, r = _retry()
+    _, fn = _exhaust_daily(r)
+    clock.t += 30_000
+    with pytest.raises(q.KitQuotaBlocked) as ei:
+        r.run(fn)
+    assert q.quota_from_exception(ei.value).reset_in == pytest.approx(4_317.0)

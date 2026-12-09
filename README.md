@@ -616,7 +616,7 @@ staff and is *not* this project; there is no PyPI release to install. Consume
 releases as git tags:
 
 ```bash
-uv add "chatkit[langchain] @ git+https://github.com/yannicd03/ChatKIT.git@v1.4.0"
+uv add "chatkit[langchain] @ git+https://github.com/yannicd03/ChatKIT.git@v1.4.1"
 ```
 
 Changes per release are listed in [CHANGELOG.md](./CHANGELOG.md).
